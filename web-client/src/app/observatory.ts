@@ -1,46 +1,91 @@
-/** The running page: streams feed the model, the navigator picks the view, the renderer draws it. */
+/** The running picture: streams feed the model, the navigator picks the view, the renderer draws it. */
+import { type Descent, descend } from '../camera/descent'
+import { focusHeight, type Landing, naturalTilt, Navigator, type Terrain } from '../camera/navigator'
 import { type Frame, inFrame, onScreen, pickBall, pickGround } from '../camera/pick'
-import { metresPerPixel, poseOf, type View } from '../camera/view'
-import { focusHeight, naturalTilt, Navigator, type Terrain } from '../camera/navigator'
 import { formatLength } from '../camera/scale'
+import { Flight, metresPerPixel, poseOf, type View, type Way } from '../camera/view'
 import { CELLS, cellGrid, nearestCell } from '../geo/icosphere'
 import { dot, length, lerp, sub, type V3 } from '../geo/vec'
 import { bodyLength } from '../hud/diagram'
-import { Hud, type Place } from '../hud/hud'
+import type { CardHost } from '../hud/card'
+import { Hud } from '../hud/hud'
+import { describeLink } from '../hud/link'
 import { adaptV2 } from '../model/adapter_v2'
-import type { Creature } from '../model/types'
+import type { Creature, LifeState, WorldScale } from '../model/types'
 import { nodesAt, placeBody, WorldModel } from '../model/world'
+import { NotFound, organism } from '../net/api'
+import { type Census, type CellCensus, heightAboveBed, rankScenes, takeCensus } from '../net/census'
 import { WorldClock } from '../net/clock'
-import { type Census, type CellCensus, cellRange, heightAboveBed, PAGE, planKey, rankScenes, servedAround, takeCensus } from '../net/census'
-import { PacketStream } from '../net/stream'
+import { PacketStream, type StreamRequest } from '../net/stream'
 import type { Placed } from '../render/creatures'
 import { Renderer, SECONDS_PER_TICK, type Settings } from '../render/renderer'
+import { type Link, type Nearby, type PlaceNow, reading, type Selected, type Stop } from '../sheets/host'
 import { Channel, type Packet } from '../wire/gns3'
 import { attachControls } from './controls'
-import { daySide, differentPlans, frameBody, frameScene, place, subsolarBetween, terminator } from './framing'
+import { daySide, differentPlans, frameBody, frameScene, place, type Sky, subsolarBetween, terminator } from './framing'
+import { LifeWindow, nearestLife } from './life_window'
+import { Recorder } from './recorder'
+import { Vitals } from './vitals'
+import { NO_WEBGL } from './words'
 
 export interface Options {
   world: number
   /** Fixed device pixels per CSS pixel; adaptive when absent. */
   pixelRatio: number | null
   texture: boolean
+  /** Begin at the edge of night and hide the first picture until the land is finished. */
+  opening: boolean
+}
+
+/** Something drawn in place of the living world. */
+export interface Stage {
+  world: WorldModel
+  /** Another name, another light: what is stored tells its own place of the star, or none. */
+  subsolar?: V3
+}
+
+export interface Move {
+  atOnce?: boolean
+  durationMs?: number
+  target?: () => V3 | null
 }
 
 const CENSUS_EVERY_MS = 240_000
 /** Below this distance the readings speak about the cell in the middle of the picture. */
-const CELL_VIEW_M = 45
-/** Below this distance single organisms fill a good part of the picture. */
-const CREATURE_VIEW_M = 3
-/** Room for the card, as a shift of the focus in half-viewports. */
-const CARD_SHIFT = -0.15
+export const CELL_VIEW_M = 45
+/** Below this distance single bodies fill a good part of the picture. */
+export const BODY_VIEW_M = 3
 /** A scene counts as open water when its bodies are typically this far off the bed. */
 const AFLOAT_M = 0.1
+/** How long the first picture may wait for the fine land. */
+const FIRST_WAIT_MS = 5000
+const STILL_MS = 1600
+/** Farther in than this many times, and a move is a descent rather than a short flight. */
+const LONG_WAY = 20
+/** The height of the selected body is compared over this many ticks. */
+const RISE_TICKS = 32
 
 export class Observatory {
   readonly world: WorldModel
   readonly hud: Hud
-  renderer: Renderer
+  /** Null in a browser that cannot draw the planet; every reading still works. */
+  renderer: Renderer | null = null
   readonly clock: WorldClock
+  readonly vitals: Vitals
+  readonly recorder = new Recorder()
+  readonly settings: Settings
+  readonly now = {
+    /** Tick of the frame on screen, and newest tick of the world. */
+    drawn: reading(0),
+    tick: reading(0),
+    speed: reading<number | null>(null),
+    link: reading<Link>({ live: false, text: 'Connecting', behind_ticks: null, paused: false },
+      (a, b) => a.live === b.live && a.text === b.text && a.behind_ticks === b.behind_ticks && a.paused === b.paused),
+    scale: reading<WorldScale | null>(null),
+    selected: reading<Selected | null>(null, (a, b) => a?.id === b?.id && a?.awake === b?.awake),
+    near: reading<Nearby | null>(null),
+    places: reading<PlaceNow[] | null>(null),
+  }
   census: Census | null = null
   /** The most rewarding cells for a visit, best first. */
   scenes: CellCensus[] = []
@@ -48,20 +93,38 @@ export class Observatory {
   selected: bigint | null = null
   /** Pictures drawn since the page opened. */
   frames = 0
+  /** Milliseconds of `performance.now()` at which the first picture was shown. */
+  shownAt: number | null = null
+  /** Drawn instead of the living world while set. */
+  stage: Stage | null = null
+  /** Called with every step of the page's clock, whether or not a picture is drawn. */
+  onStep: (now: number) => void = () => {}
+  /** Called right after a picture has been drawn. */
+  onDrawn: (view: View) => void = () => {}
+  /** While a move is guided, the first key, click or turn of the wheel goes here and does nothing else. */
+  guided: (() => void) | null = null
   private readonly canvas: HTMLCanvasElement
   private readonly options: Options
-  private readonly settings: Settings
   private readonly streams = new Map<Channel, PacketStream>()
-  private readonly terrain: Terrain
-  /** Whether the server can put the organism window around a cell; null until a frame shows it. */
-  private seeksCells: boolean | null = null
-  /** The populated cell the window was last asked for. */
-  private sought: CellCensus | null = null
-  private newWindow = false
-  /** A visit framed from the last count, until live organisms confirm it. */
+  readonly terrain: Terrain
+  readonly window: LifeWindow
+  /** A visit framed from the last count, until live bodies confirm it. */
   private arriving: { cell: number; atOnce: boolean; touches: number } | null = null
-  private aimedCell = -1
-  private lastFrameAt = 0
+  /** The view turns with the star, so that the planet turns under it. */
+  private outside: { touches: number; subsolar: V3 } | null = null
+  /** Counts moves, so that a sequence of stills knows when it is no longer wanted. */
+  private moves = 0
+  private skipStill: () => void = () => {}
+  /** Where the selected or followed bodies were last seen. */
+  private readonly seen = new Map<bigint, V3>()
+  /** A body kept in view without a card. */
+  followed: bigint | null = null
+  /** What the server said about bodies that left the window: their cell, or that they are not awake. */
+  private readonly lookups = new Map<bigint, { at: number; busy: boolean; cell: number | null; gone: boolean }>()
+  private heights: { tick: number; z: number }[] = []
+  /** Horizontal shift the view was framed with, before panels ask for room. */
+  private framedShift: [number, number] = [0, 0]
+  private nearSince: number | null = null
   private lastCensusAt = 0
   private counting = false
   private countFault: string | null = null
@@ -69,8 +132,6 @@ export class Observatory {
   /** The last place asked for has been drawn at least once. */
   private shown = false
   private lastPlayhead = -1
-  /** Tick of the picture on screen. */
-  private drawnTick = 0
   /** The browser has taken the graphics device away. */
   private lost = false
   private lastHudAt = 0
@@ -78,26 +139,35 @@ export class Observatory {
   private sharpness = 1
   private drawnRatio = 0
   private lastDrawAt = 0
+  private firstAt = 0
   private hoverAt: { x: number; y: number } | null = null
+  /** What the light of living bodies is taken from; a new object makes the renderer take it anew. */
+  private counted: { of: unknown; cells: Census['cells'] } | null = null
 
-  constructor(canvas: HTMLCanvasElement, options: Options) {
+  constructor(canvas: HTMLCanvasElement, options: Options, card: CardHost) {
     this.canvas = canvas
     this.options = options
     this.world = new WorldModel(options.world)
-    this.renderer = new Renderer(canvas)
-    this.clock = new WorldClock(options.world, () => this.follow())
+    this.clock = new WorldClock(options.world, () => this.heard())
+    this.vitals = new Vitals(options.world, () => this.wakeReadings())
+    this.window = new LifeWindow(options.world, (request) => this.open(request))
+    this.settings = { texture: options.texture, lamp: 'auto', depthOfField: true, pixelRatio: options.pixelRatio ?? 1 }
+    try {
+      this.renderer = new Renderer(canvas)
+    } catch (e) {
+      console.warn(e instanceof Error ? e.message : String(e))
+    }
     canvas.addEventListener('webglcontextlost', (e) => {
       // Without this the browser never gives the device back.
       e.preventDefault()
       this.lost = true
     })
     canvas.addEventListener('webglcontextrestored', () => {
-      this.renderer.close()
+      this.renderer?.close()
       this.renderer = new Renderer(canvas)
       this.lost = false
       this.wake()
     })
-    this.settings = { texture: options.texture, lamp: 'auto', depthOfField: true, pixelRatio: options.pixelRatio ?? 1 }
     const { world } = this
     this.terrain = {
       get radiusM() { return world.radiusM },
@@ -110,19 +180,9 @@ export class Observatory {
         if (v) this.nav?.zoom(d / v.distance, null)
         this.wake()
       },
-      toggleTexture: () => {
-        this.settings.texture = !this.settings.texture
-        this.wake()
-        return this.settings.texture
-      },
-      toggleLamp: () => {
-        this.settings.lamp = this.renderer.lampOn ? 'off' : 'on'
-        this.wake()
-        return this.settings.lamp === 'on'
-      },
-      deselect: () => this.deselect(),
+      choose: (id) => this.select(BigInt(id)),
+      card,
     })
-    this.hud.setTexture(options.texture)
     attachControls(canvas, {
       navigator: () => this.nav,
       groundAt: (x, y) => this.groundAt(x, y),
@@ -132,7 +192,11 @@ export class Observatory {
         this.hoverAt = null
         this.hud.setHover(null, 0, 0)
       },
-      escape: () => this.deselect(),
+      taken: () => {
+        const run = this.guided
+        run?.()
+        return run !== null
+      },
       wake: () => this.wake(),
     })
     addEventListener('resize', () => this.wake())
@@ -146,60 +210,70 @@ export class Observatory {
   }
 
   private watchGlobe(): void {
-    for (const channel of [Channel.Orbital, Channel.Geology, Channel.Weather]) this.open(channel, CELLS)
+    for (const channel of [Channel.Orbital, Channel.Geology, Channel.Weather]) {
+      this.open({ world: this.world.id, channel, start: 0, count: CELLS })
+    }
   }
 
   /** The server has said which worlds it has: do not knock at one that is not there. */
-  private follow(): void {
+  private heard(): void {
     if (this.clock.missing) {
       for (const s of this.streams.values()) s.close()
       this.streams.clear()
-      this.aimedCell = -1
+      this.window.forget()
     } else if (this.streams.size === 0) {
       this.watchGlobe()
       void this.count()
     }
-    this.wake()
+    this.wakeReadings()
   }
 
   wake(): void {
     this.awake = true
   }
 
+  private wakeReadings(): void {
+    this.lastHudAt = 0
+  }
+
   // --- data ---------------------------------------------------------------------------------
 
-  private open(channel: Channel, size: number): void {
-    const request = { world: this.world.id, channel, start: 0, count: size }
-    this.streams.set(channel, new PacketStream(request, (p) => this.accept(p), () => this.wake()))
+  private open(request: StreamRequest): PacketStream {
+    const stream = new PacketStream(request, (p) => this.accept(p), () => this.wakeReadings())
+    this.streams.set(request.channel, stream)
+    return stream
   }
 
   private accept(p: Packet): void {
     const update = adaptV2(p)
     if (!update) return
-    const now = performance.now()
-    if (update.kind === 'life' && this.sought && this.seeksCells === null) {
-      this.seeksCells = servedAround(this.sought, update.state.creatures.values())
-      if (this.seeksCells === false) {
-        // This server ignored the cell and sent the start of its list: ask again by position.
-        const { cell } = this.sought
-        this.aimedCell = -1
-        this.newWindow = true
-        this.aim(cell)
-        return
+    if (update.kind === 'life') {
+      const kind = this.window.take(update.state, this.census)
+      if (kind === 'skip') return
+      if (kind === 'cut') {
+        // Two windows hold different bodies, so there is nothing to interpolate between them.
+        this.world.life.clear()
+        this.recorder.clear()
       }
     }
-    if (update.kind === 'life' && this.newWindow) {
-      // Two windows hold different organisms, so there is nothing to interpolate between them.
-      this.world.life.clear()
-      this.newWindow = false
+    this.world.accept(update, performance.now())
+    if (update.kind === 'planet') this.now.scale.set(this.world.scale)
+    if (update.kind === 'life') {
+      this.arrive()
+      this.record(update.state)
     }
-    this.world.accept(update, now)
-    if (update.kind === 'life') this.arrive()
-    this.lastFrameAt = now
     this.wake()
   }
 
-  /** One pass over all organisms: the population, and where the bodies worth seeing are. */
+  /** Keep the frames of the place in view for playback. */
+  private record(state: LifeState): void {
+    const { nav } = this
+    if (!nav || nav.view.distance > CELL_VIEW_M) return
+    const cell = this.selectedCell ?? nearestCell(nav.view.dir)
+    this.recorder.push(state, [cell, ...cellGrid().neighbors[cell]])
+  }
+
+  /** One pass over all bodies: how many, and where those worth seeing are. */
   private async count(): Promise<void> {
     if (this.counting || this.clock.missing) return
     this.counting = true
@@ -208,7 +282,7 @@ export class Observatory {
       this.countFault = null
       this.lastCensusAt = performance.now()
       this.rank()
-      this.aimedCell = -1
+      this.window.again()
       this.wake()
     } catch (e) {
       this.countFault = e instanceof Error ? e.message : String(e)
@@ -220,86 +294,40 @@ export class Observatory {
 
   private rank(): void {
     const planet = this.world.planet.newest
-    if (!planet || !this.census) return
+    const { census } = this
+    if (!planet || !census) return
     const { surface } = this.world
     const { body } = cellGrid()
+    const { elevationM } = planet.fields
     const slope = (cell: number): number =>
       surface ? Math.tan(Math.acos(Math.min(1, dot(surface.smooth(body[cell].up, cell).normal, body[cell].up)))) : 0
-    this.scenes = rankScenes(this.census, planet.fields.elevationM, planet.seaLevelM, this.subsolar(), slope)
-    // Neighbouring cells share their life, so the list keeps places apart.
-    const apart: CellCensus[] = []
-    for (const s of this.scenes) {
-      if (apart.length === 5) break
-      if (apart.every((a) => dot(body[a.cell].up, body[s.cell].up) < Math.cos(0.12))) apart.push(s)
-    }
-    const places: Place[] = [
-      { title: 'Day side', detail: 'whole planet', go: () => this.go('planet') },
-      { title: 'Terminator', detail: 'edge of night', go: () => this.go('terminator') },
-      ...apart.map((s) => {
-        const bed = planet.fields.elevationM[s.cell]
-        const above = heightAboveBed(s, bed)
-        const afloat = above > AFLOAT_M
-        return {
-          title: `${afloat ? 'Open water' : 'Sea bed'} ${formatLength(planet.seaLevelM - bed - (afloat ? above : 0), 2)} down`,
-          detail: `${s.creatures.length} organisms, ${new Set(s.creatures.map(planKey)).size} body plans`,
-          go: () => this.visit(s.cell),
-        }
-      }),
-    ]
-    this.hud.setPlaces(places)
+    this.scenes = rankScenes(census, elevationM, planet.seaLevelM, this.subsolar(), slope)
+    this.now.places.set([...census.cells.values()]
+      .map((c) => ({ cell: c.cell, living: c.creatures.length, depth_m: planet.seaLevelM - elevationM[c.cell] }))
+      .sort((a, b) => b.living - a.living || a.cell - b.cell))
   }
 
-  /** Keep the organism window over the cell in view. */
-  private aim(cell: number): void {
-    if (!this.census || cell === this.aimedCell) return
-    this.aimedCell = cell
-    const entry = this.nearestLife(cell)
-    const target = entry?.cell ?? cell
-    const stream = this.streams.get(Channel.Macro)
-    if (stream && stream.state !== 'refused' && !this.newWindow) {
-      const [lo, hi] = cellRange(this.world.life.newest?.creatures.values() ?? [])
-      if (lo < target && target < hi) return
-    }
-    const base = { world: this.world.id, channel: Channel.Macro, count: PAGE }
-    const middle = entry ? entry.offset + entry.creatures.length / 2 : 0
-    const start = Math.round(Math.max(0, Math.min(middle - PAGE / 2, this.census.population - PAGE)))
-    const request = this.seeksCells === false ? { ...base, start } : { ...base, start: 0, aoiCell: target }
-    this.sought = entry
-    if (stream) {
-      this.newWindow = true
-      stream.retarget(request)
-    } else this.streams.set(Channel.Macro, new PacketStream(request, (p) => this.accept(p), () => this.wake()))
+  /** Keep the window of bodies over the cell in view. */
+  aim(cell: number): void {
+    this.window.aim(this.window.held ?? cell, this.census, this.world.life.newest)
   }
 
-  private nearestLife(cell: number): CellCensus | null {
-    const cells = this.census?.cells
-    if (!cells) return null
-    const here = cells.get(cell)
-    if (here) return here
-    const { body } = cellGrid()
-    let best: CellCensus | null = null
-    let near = Math.cos(12 / this.world.radiusM)
-    for (const c of cells.values()) {
-      const d = dot(body[c.cell].up, body[cell].up)
-      if (d > near) {
-        near = d
-        best = c
-      }
-    }
-    return best
-  }
-
-  private subsolar(): V3 {
+  subsolar(): V3 {
+    if (this.stage?.subsolar) return this.stage.subsolar
     const s = this.world.planet.sample()
     return s ? subsolarBetween(s.from.subsolar, s.to.subsolar, s.t) : [1, 0, 0]
   }
 
   private seaLevel(): number {
-    const s = this.world.planet.sample()
+    const s = (this.stage?.world ?? this.world).planet.sample()
     return s ? lerp(s.from.seaLevelM, s.to.seaLevelM, s.t) : 0
   }
 
-  /** The creature as last streamed, or as last counted when it is outside the window. */
+  get sky(): Sky {
+    return { subsolar: this.subsolar(), seaLevelM: this.seaLevel() }
+  }
+
+  /** The body as last streamed, or as last counted when it is outside the window. */
   find(id: bigint): Creature | null {
     const live = this.world.life.newest?.creatures.get(id)
     if (live) return live
@@ -310,48 +338,139 @@ export class Observatory {
     return null
   }
 
+  /** Those who share a place with `c`, from the newest frame that has it. */
+  neighbours(c: Creature): Iterable<Creature> {
+    const { newest } = this.world.life
+    return newest?.creatures.has(c.id) ? newest.creatures.values() : this.census?.cells.get(c.cell)?.creatures ?? []
+  }
+
   // --- going places -------------------------------------------------------------------------
 
-  /** `at once` skips the flight. */
-  private move(to: View, atOnce: boolean, target: (() => V3 | null) | null = null): void {
+  /** Go to a view. A long way in reduced motion is a few stills; else reduced motion cuts. */
+  private async move(to: View, m: Move = {}): Promise<Landing> {
+    const { nav } = this
+    if (!nav || nav.locked) return 'interrupted'
     this.arriving = null
+    this.outside = null
+    this.followed = null
     this.shown = false
-    if (atOnce) {
-      this.nav?.jumpTo(to, target)
-      this.renderer.cut()
+    const mine = ++this.moves
+    this.skipStill()
+    this.framedShift = [...to.shift]
+    const end: View = { ...to, shift: this.roomFor(to.shift) }
+    const far = nav.view.distance / to.distance
+    const target = m.target ?? null
+    this.wake()
+    if (m.atOnce || (this.reducedMotion && far < LONG_WAY)) {
+      nav.jumpTo(end, target)
+      this.renderer?.cut()
+      return 'arrived'
     }
-    else this.nav?.flyTo(to, performance.now(), target)
+    const long = (from: View, last: View): Descent => descend(from, last, m.durationMs ?? 0, this.world.radiusM, this.terrain.seaLevelM, this.terrain.ground)
+    if (this.reducedMotion) {
+      for (const still of long(nav.view, end).stills(this.world.radiusM, this.terrain.seaLevelM)) {
+        nav.jumpTo(still)
+        this.renderer?.cut()
+        this.wake()
+        const { touches } = nav
+        const skipped = await new Promise<boolean>((next) => {
+          const timer = setTimeout(() => next(false), STILL_MS)
+          this.skipStill = () => {
+            clearTimeout(timer)
+            next(true)
+          }
+        })
+        if (mine !== this.moves || nav.touches !== touches) return 'interrupted'
+        if (skipped) break
+      }
+      // The body may have moved while the stills were shown.
+      nav.jumpTo({ ...end, ...(target && this.placeOf(target)) }, target)
+      this.renderer?.cut()
+      this.wake()
+      return 'arrived'
+    }
+    const { durationMs } = m
+    const way = durationMs === undefined ? undefined
+      : far >= LONG_WAY ? long : (from: View, last: View): Way => new Flight(from, last, this.world.radiusM, durationMs)
+    return nav.flyTo(end, performance.now(), target, way)
+  }
+
+  private placeOf(target: () => V3 | null): Pick<View, 'dir' | 'height'> | null {
+    const p = target()
+    if (!p) return null
+    const r = length(p)
+    return { dir: [p[0] / r, p[1] / r, p[2] / r], height: r - this.world.radiusM }
+  }
+
+  /** End a flight or a row of stills at its end point, now. */
+  finish(): void {
+    this.skipStill()
+    this.nav?.finish()
     this.wake()
   }
 
-  go(where: 'planet' | 'terminator', atOnce = false): void {
+  reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches
+
+  private get aspect(): number {
+    return this.canvas.clientWidth / Math.max(this.canvas.clientHeight, 1)
+  }
+
+  /** The planet from far away; it then turns by itself under a camera that stands still. */
+  async go(where: 'planet' | 'terminator', atOnce = false, durationMs?: number): Promise<Landing> {
     const planet = this.world.planet.newest
     const { geology, radiusM } = this.world
-    if (!planet || !geology) return
+    if (!planet || !geology || !this.nav) return 'interrupted'
     this.deselect()
-    const { clientWidth, clientHeight } = this.canvas
-    this.move(where === 'planet' ? daySide(planet, this.subsolar(), radiusM)
-      : terminator(planet, geology.lavaFlux, this.subsolar(), radiusM, clientWidth / Math.max(clientHeight, 1)), atOnce)
+    const moved = this.move(where === 'planet' ? daySide(planet, this.subsolar(), radiusM)
+      : terminator(planet, geology.lavaFlux, this.subsolar(), radiusM, this.aspect), { atOnce, durationMs })
+    this.standOutside()
+    return moved
+  }
+
+  private standOutside(): void {
+    if (this.nav) this.outside = { touches: this.nav.touches, subsolar: this.subsolar() }
   }
 
   /** The liveliest patch of the bed in `cell`. */
-  visit(cell: number, atOnce = false): void {
+  async visit(cell: number, atOnce = false, durationMs?: number): Promise<Landing> {
     const counted = this.census?.cells.get(cell)
-    if (!counted || !this.world.surface || !this.nav) return
+    const { surface } = this.world
+    if (!counted || !surface || !this.nav) return 'interrupted'
     this.deselect()
     this.aim(cell)
-    const live = this.newWindow ? null : this.liveCell(cell)
-    this.move(frameScene(this.world.surface, live ?? counted, { subsolar: this.subsolar(), seaLevelM: this.seaLevel() }), atOnce)
+    const live = this.window.waiting ? null : this.liveCell(cell)
+    const moved = this.move(frameScene(surface, live ?? counted, this.sky), { atOnce, durationMs })
     if (!live) this.arriving = { cell, atOnce, touches: this.nav.touches }
+    return moved
   }
 
-  /** The organisms of `cell` in the newest frame. */
-  private liveCell(cell: number): CellCensus | null {
+  /** A place whether or not anybody is there. */
+  async look(cell: number, atOnce = false, durationMs?: number): Promise<Landing> {
+    if (this.census?.cells.get(cell)) return this.visit(cell, atOnce, durationMs)
+    const { nav } = this
+    if (!nav) return 'interrupted'
+    this.deselect()
+    this.aim(cell)
+    const dir = this.where(cell)
+    const wet = this.terrain.ground(dir) < this.terrain.seaLevelM
+    const to = place(dir, wet ? 1.5 : 9, nav.view.heading)
+    to.tilt = wet ? 1.2 : 1.05
+    to.height = focusHeight(this.terrain, dir, to.distance, 0.05)
+    return this.move(to, { atOnce, durationMs })
+  }
+
+  /** Bodies awake in the place at `dir` at the last count; null before it. */
+  cellBodies(dir: V3): number | null {
+    return this.census && (this.census.cells.get(nearestCell(dir))?.creatures.length ?? 0)
+  }
+
+  /** The bodies of `cell` in the newest frame. */
+  liveCell(cell: number): CellCensus | null {
     const creatures = [...(this.world.life.newest?.creatures.values() ?? [])].filter((c) => c.cell === cell)
     return creatures.length > 0 ? { cell, offset: 0, creatures } : null
   }
 
-  /** Aim again once live organisms arrive: those of the count may have moved on. */
+  /** Aim again once live bodies arrive: those of the count may have moved on. */
   private arrive(): void {
     const { arriving, nav } = this
     const { surface } = this.world
@@ -359,31 +478,131 @@ export class Observatory {
     this.arriving = null
     const live = this.liveCell(arriving.cell)
     if (!live || nav.touches !== arriving.touches) return
-    this.move(frameScene(surface, live, { subsolar: this.subsolar(), seaLevelM: this.seaLevel() }), arriving.atOnce)
+    const to = frameScene(surface, live, this.sky)
+    this.framedShift = [...to.shift]
+    to.shift = this.roomFor(to.shift)
+    if (nav.flying) nav.redirect(to, performance.now(), null)
+    else if (arriving.atOnce || this.reducedMotion) void this.move(to, { atOnce: true })
+    else void this.move(to)
+  }
+
+  /** Fly to a body and keep it in view, without opening its card. Null when nobody knows where it is. */
+  toBody(id: bigint, m: Move & { share?: number; shift?: [number, number]; near?: boolean } = {}): Promise<Landing> | null {
+    const c = this.find(id)
+    const { surface } = this.world
+    if (!c || !surface || !this.nav) return null
+    this.aim(c.cell)
+    const view = frameBody(surface, c, this.neighbours(c), this.sky, m.share)
+    view.shift = m.shift ?? [0, 0]
+    const moved = this.move(view, { ...m, target: () => this.centreOf(id) })
+    this.followed = id
+    return moved
+  }
+
+  /** Send a flight under way to another body, without a jump. */
+  redirect(id: bigint, share: number, shift: [number, number], durationMs: number): boolean {
+    const c = this.find(id)
+    const { nav } = this
+    const { surface } = this.world
+    if (!c || !surface || !nav?.flying) return false
+    const view = frameBody(surface, c, this.neighbours(c), this.sky, share)
+    view.shift = this.roomFor(shift)
+    nav.redirect(view, performance.now(), () => this.centreOf(id), (from, last) =>
+      descend(from, last, durationMs, this.world.radiusM, this.terrain.seaLevelM, this.terrain.ground))
+    this.followed = id
+    return true
+  }
+
+  /** Keep a body that is in the picture in view from here on, without moving to it. */
+  follow(id: bigint): Stop {
+    this.nav?.follow(() => this.centreOf(id))
+    this.followed = id
+    this.wake()
+    return () => {
+      if (this.followed !== id) return
+      this.followed = null
+      this.nav?.release()
+    }
   }
 
   select(id: bigint, atOnce = false): boolean {
     const c = this.find(id)
-    const surface = this.world.surface
-    if (!c || !surface) return false
-    this.selected = id
-    this.aim(c.cell)
-    const others = this.world.life.newest?.creatures.has(id)
-      ? this.world.life.newest.creatures.values()
-      : this.census?.cells.get(c.cell)?.creatures ?? []
-    const view = frameBody(surface, c, others, { subsolar: this.subsolar(), seaLevelM: this.seaLevel() })
-    view.shift = [CARD_SHIFT, 0]
-    this.move(view, atOnce, () => this.centreOf(id))
+    if (!c) return false
+    if (this.selected !== id) {
+      this.heights = []
+      this.selected = id
+    }
     this.hud.card.show(this.world.id, c, this.world.planet.newest?.starK ?? 5778)
+    this.now.selected.set({ id: Number(id), awake: true })
+    void this.toBody(id, { atOnce })
+    this.wakeReadings()
     return true
   }
 
+  /** Whether the server has said that the body is not awake any more. */
+  gone(id: bigint): boolean {
+    return this.lookups.get(id)?.gone === true || (id === this.selected && this.hud.card.gone)
+  }
+
+  /** Ask the server where a body is that the window does not show. Null: it is not awake any more. */
+  async locate(id: bigint): Promise<number | null> {
+    const entry = this.lookups.get(id) ?? { at: 0, busy: false, cell: null, gone: false }
+    this.lookups.set(id, entry)
+    entry.busy = true
+    entry.at = performance.now()
+    try {
+      entry.cell = (await organism(this.world.id, id)).cell
+      entry.gone = false
+      return entry.cell
+    } catch (e) {
+      if (!(e instanceof NotFound)) throw e
+      entry.gone = true
+      return null
+    } finally {
+      entry.busy = false
+    }
+  }
+
+  /** Keep the window over the followed body, and notice when it is gone. */
+  private trackFollowed(id: bigint): void {
+    if (this.alive(id) !== false || this.gone(id)) return
+    const known = this.lookups.get(id)
+    if (known?.busy || (known && performance.now() - known.at < 1000)) return
+    this.locate(id).then((cell) => { if (cell !== null) this.aim(cell) }, () => {})
+  }
+
   deselect(): void {
+    if (this.selected !== null) {
+      this.nav?.release()
+      this.seen.delete(this.selected)
+    }
     this.selected = null
+    this.followed = null
+    this.now.selected.set(null)
     this.hud.card.hide()
     this.hud.setMark(null, 1)
-    this.nav?.release()
-    this.nav?.setShift(0, 0)
+    this.framedShift = [0, 0]
+    this.makeRoom()
+    this.wake()
+  }
+
+  /** The place of the selected or followed body: from the newest frame, or from its last record. */
+  private get selectedCell(): number | null {
+    const id = this.selected ?? this.followed
+    if (id === null) return null
+    return this.world.life.newest?.creatures.get(id)?.cell
+      ?? (id === this.selected ? this.hud.card.lastCell : this.lookups.get(id)?.cell ?? this.find(id)?.cell ?? null)
+  }
+
+  private roomFor(shift: [number, number]): [number, number] {
+    const covered = this.hud.covered() / Math.max(this.canvas.clientWidth, 1)
+    // A panel over the whole picture leaves no room to move into.
+    return covered <= 0 || covered > 0.7 ? [...shift] : [Math.min(shift[0], -covered), shift[1]]
+  }
+
+  /** A panel was opened or closed: bring the middle of the picture to the middle of what is left of it. */
+  makeRoom(): void {
+    this.nav?.setShift(...this.roomFor(this.framedShift))
     this.wake()
   }
 
@@ -395,17 +614,24 @@ export class Observatory {
     return differentPlans((lit.length > 0 ? lit : cells).flatMap((c) => c.creatures), count)
   }
 
-  /** Where a creature is at the playhead, planet-centred. */
-  private centreOf(id: bigint): V3 | null {
-    const { surface, life } = this.world
-    const span = life.sample()
+  /**
+   * Where a body is at the playhead, planet-centred. Out of sight, for example while the window of
+   * bodies moves after it, it is where it was last seen; the picture must not run to an old count.
+   */
+  centreOf(id: bigint): V3 | null {
+    const { surface, life } = this.stage?.world ?? this.world
     if (!surface) return null
+    if (this.gone(id)) return null
+    const span = life.sample()
     const from = span?.from.creatures.get(id)
     const to = span?.to.creatures.get(id)
-    const nodes = span ? nodesAt(from, to, span.t) : null
-    const c = to ?? from ?? this.find(id)
-    if (!c) return null
-    return placeBody(surface, c.cell, nodes ?? c.nodes, this.seaLevel()).centre
+    const c = to ?? from
+    if (!c && this.seen.has(id)) return this.seen.get(id) as V3
+    const at = c ?? this.find(id)
+    if (!at) return null
+    const { centre } = placeBody(surface, at.cell, (span && nodesAt(from, to, span.t)) ?? at.nodes, this.seaLevel())
+    if (c && !this.stage) this.seen.set(id, centre)
+    return centre
   }
 
   // --- picking ------------------------------------------------------------------------------
@@ -433,15 +659,19 @@ export class Observatory {
     return frame && pickGround(frame, this.terrain.ground, x, y)
   }
 
+  get placed(): readonly Placed[] {
+    return this.renderer?.creatures.placed ?? []
+  }
+
   private creatureAt(x: number, y: number): Placed | null {
     const { frame } = this
-    return frame && pickBall(frame, this.renderer.creatures.placed, x, y)
+    return frame && pickBall(frame, this.placed, x, y)
   }
 
   private click(x: number, y: number): void {
-    const nav = this.nav
-    const surface = this.world.surface
-    if (!nav || !surface) return
+    const { nav, census } = this
+    const { surface } = this.world
+    if (!nav || !surface || nav.locked || this.stage) return
     const hit = this.creatureAt(x, y)
     if (hit) {
       this.select(hit.creature.id)
@@ -451,19 +681,18 @@ export class Observatory {
     if (!dir) return
     const { distance, heading } = nav.view
     if (this.selected !== null) this.deselect()
-    if (distance < CREATURE_VIEW_M) {
+    if (distance < BODY_VIEW_M) {
       // Close to the bed a click only brings the spot to the middle.
       const height = focusHeight(this.terrain, dir, distance, 0.01)
-      this.move({ ...nav.view, dir, height, tilt: Math.max(nav.view.tilt, naturalTilt(distance)), shift: [0, 0] }, false)
+      void this.move({ ...nav.view, dir, height, tilt: Math.max(nav.view.tilt, naturalTilt(distance)), shift: [0, 0] })
       return
     }
-    const life = this.nearestLife(nearestCell(dir))
-    const { body } = cellGrid()
-    if (life && dot(body[life.cell].up, dir) > Math.cos(5 / surface.radiusM)) this.visit(life.cell)
+    const life = census && nearestLife(census, nearestCell(dir), 12)
+    if (life && dot(this.where(life.cell), dir) > Math.cos(5 / surface.radiusM)) void this.visit(life.cell)
     else {
       const to = place(dir, distance > 60 ? 34 : Math.max(distance / 3, 4), heading)
       to.height = focusHeight(this.terrain, dir, to.distance, 0.01)
-      this.move(to, false)
+      void this.move(to)
     }
   }
 
@@ -475,9 +704,9 @@ export class Observatory {
    */
   get settled(): boolean {
     const { nav, renderer, world } = this
-    if (this.lost || !world.ready || !nav || !nav.arrived || !this.shown || this.arriving) return false
+    if (!renderer || this.lost || !world.ready || !nav || !nav.arrived || !this.shown || this.arriving || this.shownAt === null) return false
     if (this.settings.texture && renderer.land !== 'drawn') return false
-    if (nav.view.distance <= CELL_VIEW_M && (world.life.newest === null || this.newWindow)) return false
+    if (nav.view.distance <= CELL_VIEW_M && (world.life.newest === null || this.window.waiting)) return false
     return (nav.view.distance > CELL_VIEW_M || renderer.creatures.complete) && renderer.exposed
   }
 
@@ -487,56 +716,115 @@ export class Observatory {
 
   private readonly step = (now: number): void => {
     requestAnimationFrame(this.step)
-    const { world } = this
+    const { world, clock } = this
     world.planet.advance(now)
-    const playhead = world.life.advance(now)
-    if (this.lost) {
-      this.hud.setNotice('The graphics device was reset. Waiting for the browser to give it back; reload the page if this stays.')
-      return
-    }
-    if (!world.ready || this.clock.missing) {
-      this.showWaiting(now)
-      return
-    }
-    if (!this.nav) {
-      const planet = world.planet.newest
-      if (!planet) return
-      this.nav = new Navigator(this.terrain, daySide(planet, this.subsolar(), this.world.radiusM))
-    }
-    this.hud.setNotice(null)
+    world.life.advance(now)
+    if (this.stage) this.stage.world.life.advance(now)
     if (this.census && this.scenes.length === 0) this.rank()
-    if (now - this.lastCensusAt > CENSUS_EVERY_MS && this.census) void this.count()
-    if (!this.census && this.countFault && now - this.lastCensusAt > CENSUS_EVERY_MS) void this.count()
+    if (now - this.lastCensusAt > CENSUS_EVERY_MS && (this.census || this.countFault)) void this.count()
+    if (!clock.missing) this.vitals.poll(now)
+    this.track(now)
+    if (this.lost) this.hud.setNotice('The graphics device was reset. Waiting for the browser to give it back; reload the page if this stays.')
+    else if (!world.ready || clock.missing) this.showWaiting()
+    else if (this.renderer) this.draw(this.renderer, now)
+    else {
+      this.hud.setNotice(NO_WEBGL)
+      this.uncover()
+    }
+    this.onStep(now)
+  }
 
-    const { nav, renderer, hud } = this
+  private draw(renderer: Renderer, now: number): void {
+    const { world, options } = this
+    const planet = world.planet.newest
+    const { geology } = world
+    if (!planet || !geology) return
+    if (!this.nav) {
+      this.nav = new Navigator(this.terrain, options.opening
+        ? terminator(planet, geology.lavaFlux, this.subsolar(), world.radiusM, this.aspect) : daySide(planet, this.subsolar(), world.radiusM))
+      this.framedShift = [...this.nav.view.shift]
+      this.standOutside()
+      this.firstAt = now
+    }
+    if (this.shownAt !== null) this.hud.setNotice(null)
+    const { nav, hud } = this
+    const shown = this.stage?.world ?? world
+    const playhead = shown.life.tick
+    this.turn(nav)
     const { pending, arrived } = renderer.creatures
-    // Between frames only the organisms change, and they are too small to see from afar.
+    // Between frames only the bodies change, and they are too small to see from afar.
     const moving = nav.moving || (playhead !== this.lastPlayhead && nav.view.distance < CELL_VIEW_M)
     // While more bodies are being meshed, show the finished ones at a relaxed pace.
     const arrivals = arrived && (pending === 0 || now - this.lastDrawAt > 500)
     const fresh = moving || this.awake || arrivals || renderer.adapting || renderer.land === 'arrived'
     if (!fresh && this.drawnRatio === this.fullRatio) {
-      this.track(now, moving)
+      this.reveal(renderer, now)
       return
     }
     this.awake = false
     this.lastPlayhead = playhead
     const view = nav.update(now)
-    if (view.distance < CELL_VIEW_M) this.aim(nearestCell(view.dir))
+    if (view.distance < CELL_VIEW_M || this.window.held !== null) this.aim(this.selectedCell ?? nearestCell(view.dir))
     this.chooseRatio(now, moving)
-    const close = view.distance < CELL_VIEW_M && world.life.newest !== null
-    this.drawnTick = close ? playhead : world.planet.tick
-    renderer.render(world, view, {
-      seaLevelM: this.seaLevel(), subsolar: this.subsolar(), seconds: this.drawnTick * SECONDS_PER_TICK, counted: this.census,
+    const close = view.distance < CELL_VIEW_M && shown.life.newest !== null
+    const tick = close ? playhead : shown.planet.tick
+    renderer.render(shown, view, {
+      seaLevelM: this.seaLevel(), subsolar: this.subsolar(), seconds: tick * SECONDS_PER_TICK, counted: this.lifeFor(shown),
     }, this.settings, now)
+    this.now.drawn.set(Math.floor(tick))
     this.frames++
     this.shown = true
     this.drawnRatio = this.settings.pixelRatio
     hud.setScale(view.distance, this.canvas.clientHeight)
-    hud.setNear(view.distance < CREATURE_VIEW_M)
-    hud.setLamp(renderer.lampOn)
+    hud.setNear(view.distance < BODY_VIEW_M)
     this.mark(view)
-    this.track(now, moving)
+    this.onDrawn(view)
+    this.reveal(renderer, now)
+  }
+
+  /** The first picture is shown when its land is finished, or after a few seconds without. */
+  private reveal(renderer: Renderer, now: number): void {
+    if (this.shownAt !== null || this.frames === 0) return
+    if (this.settings.texture && renderer.land !== 'drawn' && now - this.firstAt < FIRST_WAIT_MS) return
+    this.hud.setNotice(null)
+    this.uncover()
+  }
+
+  private uncover(): void {
+    this.shownAt ??= performance.now()
+    document.body.classList.remove('before')
+  }
+
+  /** From outside the camera stands still against the star, and the planet turns. */
+  private turn(nav: Navigator): void {
+    const { outside } = this
+    if (!outside || this.stage) return
+    if (outside.touches !== nav.touches || nav.flying) {
+      if (outside.touches !== nav.touches) this.outside = null
+      else outside.subsolar = this.subsolar()
+      return
+    }
+    const now = this.subsolar()
+    const before = outside.subsolar
+    const angle = Math.atan2(before[0] * now[1] - before[1] * now[0], before[0] * now[0] + before[1] * now[1])
+    // Less than half a pixel is not worth a picture.
+    const seen = (Math.abs(angle) * this.world.radiusM) / metresPerPixel(nav.view.distance, this.canvas.clientHeight)
+    if (seen < 0.5) return
+    nav.turnWest(angle)
+    outside.subsolar = now
+    this.wake()
+  }
+
+  /** The renderer takes the colour of life anew when it is given another object. */
+  private lifeFor(shown: WorldModel): { cells: Census['cells'] } | null {
+    const of = shown === this.world ? this.census : shown
+    if (this.counted?.of !== of) this.counted = of === null ? null : { of, cells: shown === this.world || !this.census ? this.census?.cells ?? new Map() : this.stageCells(shown) }
+    return this.counted
+  }
+
+  /** On the present planet the present life keeps its colour; a stored planet has none on record. */
+  private stageCells(shown: WorldModel): Census['cells'] {
+    return shown.surface === this.world.surface ? this.census?.cells ?? new Map() : new Map()
   }
 
   /** Lower the resolution while things move on a slow machine; draw still pictures in full. */
@@ -551,12 +839,11 @@ export class Observatory {
     this.settings.pixelRatio = this.fullRatio * Math.ceil(this.sharpness * 5) / 5
   }
 
-  private showWaiting(now: number): void {
-    const { world, clock } = this
-    this.trackLink(now)
+  private showWaiting(): void {
+    const { clock } = this
     if (clock.missing) {
       const known = clock.heads?.map((h) => `World ${h.id}: ${h.name}`) ?? []
-      this.hud.setNotice(`World ${world.id} does not exist on this server.`, known)
+      this.hud.setNotice('This server has no such world', known)
       return
     }
     const streams = [...this.streams.values()]
@@ -565,127 +852,163 @@ export class Observatory {
       return
     }
     const refused = streams.find((s) => s.state === 'refused')
-    if (refused) {
-      this.hud.setNotice(`The stream could not be read: ${refused.fault}`)
-      return
-    }
-    const part = (name: string, here: boolean): string => `${name}: ${here ? 'received' : 'waiting'}`
-    this.hud.setNotice('Waiting for the world server. It answers between simulation steps.', [
-      part('Planet', world.planet.newest !== null),
-      part('Geology', world.geology !== null),
-      part('Weather', world.weather !== null),
-    ])
+    this.hud.setNotice(refused ? `The stream could not be read: ${refused.fault}` : 'Connecting to the world server')
   }
 
+  // --- readings -----------------------------------------------------------------------------
+
   private trackLink(now: number): void {
+    const { clock } = this
     const states = [...this.streams.values()]
     const worst = states.find((s) => s.state === 'refused') ?? states.find((s) => s.state === 'lost')
       ?? states.find((s) => s.state === 'connecting')
     const { planet, life } = this.world
     const received = Math.max(planet.newest?.tick ?? 0, life.newest?.tick ?? 0)
-    this.hud.setLink({
-      state: worst?.state ?? 'live',
-      fault: worst?.fault ?? null,
-      missing: this.clock.missing,
-      met: received > 0,
-      age: (now - this.lastFrameAt) / 1000,
-      ticksPerSecond: this.clock.ticksPerSecond,
-      behind: Math.max(received, this.clock.tickAt(now) ?? 0) - this.drawnTick,
+    const newest = Math.max(received, clock.tickAt(now) ?? 0)
+    const drawn = this.stage ? received : this.renderer && this.frames > 0 ? this.now.drawn.value : received
+    const behind = received > 0 ? Math.max(0, newest - drawn) : null
+    const speed = clock.ticksPerSecond
+    const { lamp, text } = describeLink({
+      state: worst?.state ?? (states.length === 0 ? 'connecting' : 'live'), fault: worst?.fault ?? null, missing: clock.missing,
+      met: received > 0, stopped: clock.head?.stopped ?? null, ticksPerSecond: speed, tick: drawn, behind: behind ?? 0,
     })
-  }
-
-  /** Anchored flora in `cell`, or everywhere, from the newest frame that lists it. */
-  private floraIn(cell: number | null): number | null {
-    const live = this.world.life.newest?.flora
-    if (live) return cell === null ? live.length : live.filter((f) => f.cell === cell).length
-    const counted = this.census?.flora
-    if (!counted) return null
-    return cell === null ? [...counted.values()].reduce((a, b) => a + b, 0) : counted.get(cell) ?? 0
+    this.hud.setLink(lamp, text)
+    this.now.link.set({ live: lamp === 'live', text, behind_ticks: behind === null ? null : Math.round(behind), paused: clock.head?.paused ?? false })
+    this.now.speed.set(speed)
+    if (newest > this.now.tick.value) this.now.tick.set(Math.floor(newest))
   }
 
   /** Readings and labels, a few times a second. */
-  private track(now: number, moving: boolean): void {
+  private track(now: number): void {
+    const moving = this.nav?.moving ?? false
     if (now - this.lastHudAt < (moving ? 100 : 250)) return
+    const passed = now - this.lastHudAt
     this.lastHudAt = now
-    const { world, nav, hud } = this
-    const planet = world.planet.newest
-    if (!planet || !nav) return
+    const { nav, hud, vitals, world } = this
     this.trackLink(now)
-    hud.setWorld({
-      name: this.clock.name,
-      tick: Math.floor(this.drawnTick),
-      population: this.census?.population ?? null,
-      censusTick: this.census?.tick ?? 0,
-      seaLevelM: planet.seaLevelM,
-    })
-    const f = planet.fields
-    const cell = nearestCell(nav.view.dir)
-    const close = nav.view.distance < CELL_VIEW_M
-    const pair = (v: Float32Array): number => Math.hypot(v[2 * cell], v[2 * cell + 1])
-    hud.setHere({
-      meanTemperatureK: f.temperatureK.reduce((a, b) => a + b, 0) / CELLS,
-      cell: close ? {
-        index: cell,
-        temperatureK: f.temperatureK[cell],
-        elevationM: f.elevationM[cell] - planet.seaLevelM,
-        windMs: pair(f.windMs),
-        currentMs: pair(f.currentMs),
-        creatures: this.census ? this.census.cells.get(cell)?.creatures.length ?? 0 : null,
-      } : null,
-      flora: this.floraIn(close ? cell : null),
-    })
+    const held = vitals.held ?? (this.census && { tick: this.census.tick, living: this.census.population, dormant: null })
+    if (world.planet.newest) {
+      hud.setWorld({
+        name: this.clock.name,
+        tick: this.renderer ? this.now.drawn.value : this.now.tick.value,
+        living: held?.living ?? null,
+        dormant: held?.dormant ?? null,
+        countedAt: held?.tick ?? 0,
+        caps: vitals.status?.caps ?? null,
+      })
+    }
     if (this.selected !== null) this.trackSelected()
+    if (nav && !nav.following && !nav.flying && this.guided === null) this.followed = null
+    if (this.followed !== null && this.followed !== this.selected) this.trackFollowed(this.followed)
+    if (!nav || !world.surface) return
+    this.trackNear(nav, passed)
+    this.trackBodies(nav)
     if (this.hoverAt) {
       const { x, y } = this.hoverAt
       const hit = this.creatureAt(x, y)
       this.canvas.style.cursor = hit ? 'pointer' : ''
-      hud.setHover(hit && `Organism ${hit.creature.id}, ${formatLength(bodyLength(hit.creature.nodes))}`, x, y)
+      hud.setHover(hit && `Organism ${Number(hit.creature.id).toLocaleString('en')}, ${formatLength(bodyLength(hit.creature.nodes))}`, x, y)
     }
+  }
+
+  private trackNear(nav: Navigator, passedMs: number): void {
+    const { eye } = poseOf(nav.view, this.world.radiusM)
+    let away = Infinity
+    if (nav.view.distance < CELL_VIEW_M && !this.stage) {
+      for (const p of this.placed) away = Math.min(away, length(sub(p.centre, eye)) - p.radius)
+    }
+    if (away === Infinity) {
+      this.nearSince = null
+      this.now.near.set(null)
+      return
+    }
+    const distance = Math.max(away, 0)
+    this.nearSince = distance > BODY_VIEW_M ? null : (this.nearSince ?? -passedMs) + passedMs
+    this.now.near.set({ cell: nearestCell(nav.view.dir), distance_m: distance, near_ms: this.nearSince ?? 0, by_person: nav.byHand })
+  }
+
+  private trackBodies(nav: Navigator): void {
+    const { frame } = this
+    if (!frame || nav.view.distance > 2 * BODY_VIEW_M || this.stage) {
+      this.hud.bodies.update([])
+      return
+    }
+    const { eye } = poseOf(nav.view, this.world.radiusM)
+    this.hud.bodies.update(this.placed.flatMap((p) => {
+      const s = onScreen(frame, p.centre)
+      const radius = p.radius / metresPerPixel(s.depth, frame.height)
+      if (s.depth <= 0 || radius < 1.5 || s.x < 0 || s.x > frame.width || s.y < 0 || s.y > frame.height) return []
+      return [{ id: Number(p.creature.id), parts: p.creature.parents.length, away: length(sub(p.centre, eye)), x: s.x, y: s.y, radius }]
+    }))
   }
 
   /** Whether `id` is in the newest frame; null while the frame for its place is on the way. */
   alive(id: bigint): boolean | null {
-    const newest = this.world.life.newest
-    return newest === null || this.newWindow ? null : newest.creatures.has(id)
+    const { newest } = this.world.life
+    return newest === null || this.window.waiting ? null : newest.creatures.has(id)
   }
 
   /** Whether the body of `id` was drawn in the last picture, with its middle inside the frame. */
   shows(id: bigint): boolean {
-    const p = this.renderer.creatures.placed.find((q) => q.creature.id === id)
+    const p = this.placed.find((q) => q.creature.id === id)
     if (!p?.mesh || !this.frame) return false
     return inFrame(this.frame, p.centre)
   }
 
-  /** Scenes whose organisms live on the bed, best first. */
+  /** Scenes whose bodies live on the bed, best first. */
   get bedScenes(): CellCensus[] {
     const elevation = this.world.planet.newest?.fields.elevationM
     return elevation ? this.scenes.filter((s) => heightAboveBed(s, elevation[s.cell]) <= AFLOAT_M) : []
   }
 
+  /** Keep the card and the window with the selected body, and find out what became of a lost one. */
   private trackSelected(): void {
     const { life, surface, planet } = this.world
-    if (this.selected === null || !surface || !planet.newest) return
-    const c = life.newest?.creatures.get(this.selected) ?? null
+    const { card } = this.hud
+    const id = this.selected
+    if (id === null || !surface || !planet.newest) return
+    const c = life.newest?.creatures.get(id)
     if (!c) {
-      if (life.newest && !this.newWindow) this.hud.card.update(null, null)
+      if (card.gone) {
+        if (this.now.selected.value?.awake) {
+          this.now.selected.set({ id: Number(id), awake: false })
+          this.nav?.release()
+          this.wake()
+        }
+      } else if (life.newest && !this.window.waiting) {
+        card.missing()
+        if (card.lastCell !== null) this.aim(card.lastCell)
+      }
       return
     }
-    this.hud.card.show(this.world.id, c, planet.newest.starK)
+    this.now.selected.set({ id: Number(id), awake: true })
+    card.show(this.world.id, c, planet.newest.starK)
     const bed = surface.cellElevation(c.cell)
     let lowest = Infinity
     for (let i = 0; i < c.nodes.length; i += 4) lowest = Math.min(lowest, c.nodes[i + 2] - c.nodes[i + 3])
-    this.hud.card.update(c, { depthM: this.seaLevel() - c.nodes[2], aboveBedM: lowest - bed })
+    const tick = life.newest?.tick ?? 0
+    card.update(c, { depthM: this.seaLevel() - c.nodes[2], aboveBedM: lowest - bed, risesMmS: this.rise(tick, c.nodes[2]), tick })
+  }
+
+  /** Change of height over the last second of its own time, mm/s; null while too few frames are here. */
+  private rise(tick: number, z: number): number | null {
+    const { heights } = this
+    if (heights.at(-1)?.tick !== tick) heights.push({ tick, z })
+    while (heights.length > 2 && tick - heights[1].tick >= RISE_TICKS) heights.shift()
+    const first = heights[0]
+    return tick - first.tick < RISE_TICKS ? null : ((z - first.z) * 1000) / ((tick - first.tick) * SECONDS_PER_TICK)
   }
 
   private mark(view: View): void {
     const h = this.canvas.clientHeight
-    const point = this.selected === null ? null : this.centreOf(this.selected)
-    const c = this.selected === null ? null : this.find(this.selected)
-    if (!point || !c || !this.frame) {
+    const { selected, frame } = this
+    const point = selected === null || this.hud.card.gone ? null : this.centreOf(selected)
+    const c = selected === null ? null : this.find(selected)
+    if (!point || !c || !frame || this.stage) {
       this.hud.setMark(null, h)
       return
     }
-    const s = onScreen(this.frame, point)
+    const s = onScreen(frame, point)
     if (s.depth <= 0 || length(sub(point, poseOf(view, this.world.radiusM).eye)) > 60) {
       this.hud.setMark(null, h)
       return

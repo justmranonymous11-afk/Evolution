@@ -82,18 +82,22 @@ export function daySide(planet: PlanetState, subsolar: V3, radiusM: number): Vie
   return { dir: best, height: 0, distance: 340, heading: headingOf(best, ahead), tilt: 0, shift: [0, 0.05] }
 }
 
+/** A night edge is near a place when the way there is at most this arc, radians. */
+const NEAR_EDGE = 1.2
+
 /**
  * Low over the edge of night, looking along the limb with day ahead: from the part of that edge with
  * coast and the mirrored star in the last light, glowing lava in the dark, and no peak standing
- * before the eye.
+ * before the eye. With `towards`, from a part near that direction when it is nearly as good.
  */
-export function terminator(planet: PlanetState, lavaFlux: Float32Array, subsolar: V3, radiusM: number, aspect: number): View {
+export function terminator(
+  planet: PlanetState, lavaFlux: Float32Array, subsolar: V3, radiusM: number, aspect: number, towards: V3 | null = null,
+): View {
   const { body } = cellGrid()
   const f = planet.fields
   const pole: V3 = Math.abs(subsolar[2]) < 0.8 ? [0, 0, 1] : [0, 1, 0]
   const along = unit(cross(pole, subsolar))
-  let best: View | null = null
-  let top = -Infinity
+  const views: { view: View; score: number }[] = []
   for (let k = 0; k < 36; k++) {
     const dir = unit(add(scale(subsolar, 0.10), about(subsolar, along, (k * Math.PI) / 18)))
     for (const turned of [-0.30, 0.30]) {
@@ -118,13 +122,13 @@ export function terminator(planet: PlanetState, lavaFlux: Float32Array, subsolar
         if (mu < 0.05 && above > -1) score += 1.5 * Math.min(1, 20 * lavaFlux[i])
         if (above > PEAK_M) score -= (0.6 * above) / PEAK_M * (70 / s.depth) ** 2
       }
-      if (score > top) {
-        top = score
-        best = view
-      }
+      views.push({ view, score })
     }
   }
-  return best as View
+  views.sort((a, b) => b.score - a.score)
+  const least = views[0].score - 0.45 * Math.abs(views[0].score)
+  const near = towards && views.find((v) => v.score >= least && dot(v.view.dir, towards) > Math.cos(NEAR_EDGE))
+  return (near || views[0]).view
 }
 
 /** A place on the ground seen from a moderate height, for clicks far from any life. */
@@ -187,9 +191,12 @@ function openness(points: V3[], right: V3, top: V3): { shown: number; plane: num
 
 /**
  * One body filling `share` of the picture height, from the side with the best light, the widest
- * silhouette and the clearest line of sight, and high enough to show the plan of a flat one.
+ * silhouette and the clearest line of sight, and high enough to show the plan of a flat one. `coming`
+ * is the heading of a camera on its way here: a side that asks for less turning is a little better.
  */
-export function frameBody(surface: Surface, who: Creature, others: Iterable<Creature>, sky: Sky, share = 0.52): View {
+export function frameBody(
+  surface: Surface, who: Creature, others: Iterable<Creature>, sky: Sky, share = 0.52, coming: number | null = null,
+): View {
   const b = bodyOf(surface, who, sky.seaLevelM)
   const distance = clamp(distanceFor(b.radius, share), 0.05, 2)
   const up = unit(b.centre)
@@ -230,6 +237,7 @@ export function frameBody(surface: Surface, who: Creature, others: Iterable<Crea
     const score = 1.1 * lightScore(up, heading, sky.subsolar) + (0.8 * width) / b.radius - 1.6 * blocked
       + 1.3 * shown * plane - 0.9 * (TILTS[0] - Math.min(tilt, TILTS[0]))
       - (12 * Math.max(buried, 0)) / distance - 1.2 * lean
+      - (coming === null ? 0 : 0.3 * (1 - Math.cos(heading - coming)))
     if (score > top) {
       top = score
       best = { heading, tilt }
@@ -238,13 +246,19 @@ export function frameBody(surface: Surface, who: Creature, others: Iterable<Crea
   return viewAt(surface, b.centre, distance, best.heading, best.tilt)
 }
 
+interface Patch {
+  focus: V3
+  bodies: Creature[]
+}
+
 /** The liveliest patch of bed in a cell: many large bodies of different plans close together. */
-export function frameScene(surface: Surface, cell: CellCensus, sky: Sky): View {
-  const bodies = cell.creatures.map((c) => ({ c, b: bodyOf(surface, c, sky.seaLevelM) }))
-  let focus = bodies[0]?.b.centre ?? scale(cellGrid().body[cell.cell].up, surface.radiusM + surface.cellElevation(cell.cell))
+export function bestPatch(surface: Surface, cell: CellCensus, seaLevelM: number): Patch | null {
+  const bodies = cell.creatures.map((c) => ({ c, b: bodyOf(surface, c, seaLevelM) }))
+  let best: Patch | null = null
   let top = -Infinity
   for (const at of bodies) {
     const plans = new Set<string>()
+    const near: Creature[] = []
     let score = 0
     let sum: V3 = [0, 0, 0]
     let weight = 0
@@ -252,6 +266,7 @@ export function frameScene(surface: Surface, cell: CellCensus, sky: Sky): View {
       const away = length(sub(b.centre, at.b.centre))
       if (away > PATCH_M) continue
       const size = Math.min(c.parents.length, 24)
+      near.push(c)
       score += size / 12
       if (size >= 4) plans.add(planKey(c))
       sum = add(sum, scale(b.centre, size))
@@ -260,9 +275,17 @@ export function frameScene(surface: Surface, cell: CellCensus, sky: Sky): View {
     score = Math.sqrt(score) * (1 + plans.size)
     if (score > top) {
       top = score
-      focus = scale(sum, 1 / weight)
+      best = { focus: scale(sum, 1 / weight), bodies: near }
     }
   }
+  return best
+}
+
+/** The patch above, seen from close by; the middle of the place when nobody is there. */
+export function frameScene(surface: Surface, cell: CellCensus, sky: Sky): View {
+  const bodies = cell.creatures.map((c) => ({ c, b: bodyOf(surface, c, sky.seaLevelM) }))
+  const focus = bestPatch(surface, cell, sky.seaLevelM)?.focus
+    ?? scale(cellGrid().body[cell.cell].up, surface.radiusM + surface.cellElevation(cell.cell) + 0.02)
   const dir = unit(focus)
   const distance = 0.52
   const tilt = 1.32

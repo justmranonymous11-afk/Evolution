@@ -11,6 +11,8 @@ export interface StreamRequest {
   count: number
   /** Put the window around this cell, `start` counting from there. Older servers ignore it. */
   aoiCell?: number
+  /** Whose signals to send, on the acoustic and predictive channels. */
+  organism?: number
 }
 
 export function socketUrl(q: StreamRequest, base: string = location.href): string {
@@ -24,6 +26,7 @@ export function socketUrl(q: StreamRequest, base: string = location.href): strin
     start: String(q.start),
     count: String(q.count),
     ...(q.aoiCell === undefined ? {} : { aoi_cell: String(q.aoiCell) }),
+    ...(q.organism === undefined ? {} : { organism: String(q.organism) }),
   }).toString()
   return url.href
 }

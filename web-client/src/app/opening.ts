@@ -1,0 +1,255 @@
+/**
+ * The first minute: the planet at the edge of night, one button, one uncut way down to a body, and what
+ * is known about it. Every sentence has a time and a source; without the source there is no sentence.
+ */
+import type { Landing } from '../camera/navigator'
+import { bodyLength } from '../hud/diagram'
+import { button, find } from '../hud/dom'
+import { ask, type OrganismDetail, organism } from '../net/api'
+import type { Answer } from '../net/contract'
+import type { Sheets } from '../sheets/host'
+import type { Shell } from './host'
+import type { Observatory } from './observatory'
+import { type Cue, Script } from './script'
+import { type Choice, chooseBody } from './why'
+import {
+  ANOTHER, AT_NIGHT, bodyLine, emptyLine, foundersLine, GOES_ON, goneWords, heldLine, lineLine, planetSize, timeLine, visitsLine,
+} from './words'
+
+const STORED = 'genesis.opened'
+export const DESCENT_MS = 14_000
+/** Share of the picture's height the body fills on arrival, and where it stands: at the left third. */
+const SHARE = 0.36
+const AT_THIRD: [number, number] = [-1 / 3, 0.08]
+
+/** Milliseconds from the first picture. */
+export const BEFORE = { size: 1500, choice: 2000, founders: 7000, held: 13_000, goesOn: 19_000 } as const
+/** Milliseconds from the arrival. */
+export const AFTER = { body: 3000, time: 8000, visits: 14_000, line: 20_000, acts: 26_000 } as const
+/** A sentence that comes first moves the others back by this much. */
+const LATER_MS = 5000
+/** Between the acts and the corners. */
+const CORNERS_MS = 900
+
+type Phase = 'edge' | 'descent' | 'beside' | 'over'
+
+export class Opening {
+  phase: Phase = 'edge'
+  /** The time line of the opening for scripts that watch it: what happened, in milliseconds of `performance.now()`. */
+  readonly marks: Record<string, number> = {}
+  private readonly app: Observatory
+  private readonly shell: Shell
+  private readonly sheets: Sheets
+  private readonly offers = find('offers')
+  private script: Script
+  private start: number | null = null
+  /** Time spent with a sheet open does not count. */
+  private paused = 0
+  private last = 0
+  private choice: Choice | null = null
+  private readonly lost = new Set<number>()
+  private died = false
+  private descend: HTMLButtonElement | null = null
+  private stopKeys: () => void = () => {}
+  private detail: OrganismDetail | null = null
+  private visits: Answer<'GET /api/looks/{world}/{cell}'> | null = null
+  private steps: number | null = null
+  private touches = 0
+  /** Questions to the server that may still give a sentence. */
+  private asked = 0
+
+  constructor(app: Observatory, shell: Shell, sheets: Sheets) {
+    this.app = app
+    this.shell = shell
+    this.sheets = sheets
+    const { vitals, clock } = app
+    this.script = new Script([
+      { at: BEFORE.size, text: () => app.world.surface && planetSize(app.world.radiusM) },
+      { at: BEFORE.founders, text: () => emptyLine(vitals.held) ?? foundersLine(vitals.status?.founders ?? null) },
+      { at: BEFORE.held, text: () => heldLine(vitals.held) },
+      { at: BEFORE.goesOn, text: () => clock.went && clock.head?.stopped === null ? GOES_ON : null },
+    ])
+  }
+
+  /** Whether this browser has seen the opening. */
+  static get seen(): boolean {
+    try {
+      return localStorage.getItem(STORED) !== null
+    } catch {
+      return false
+    }
+  }
+
+  private static remember(): void {
+    try {
+      localStorage.setItem(STORED, new Date().toISOString())
+    } catch {
+      // A browser that stores nothing sees the opening again.
+    }
+  }
+
+  step(now: number): void {
+    const { app } = this
+    if (this.phase === 'over' || app.shownAt === null) return
+    this.start ??= app.shownAt
+    this.marks.shown ??= app.shownAt
+    if (this.shell.sheetFrame.front) this.paused += now - this.last
+    this.last = now
+    const t = now - this.start - this.paused
+    if (this.phase === 'edge') this.offer(t)
+    if (this.phase === 'descent') this.watchOver()
+    if (this.phase === 'beside') this.beside()
+    if (this.phase === 'edge' || this.phase === 'beside') this.script.step(t, (s) => this.say(s))
+  }
+
+  private say(sentence: string): void {
+    this.app.hud.narration.say(sentence)
+  }
+
+  /** The two ways on, from two seconds after the first picture until one is used. */
+  private offer(t: number): void {
+    const { app, offers } = this
+    if (t < BEFORE.choice) return
+    if (!offers.firstChild) offers.append(button('Look around on my own', () => this.alone(), { class: 'plain', id: 'on-my-own' }))
+    this.choice ??= chooseBody(app, this.lost)
+    if (!this.choice || this.descend) return
+    // The bodies there are streamed from now on, so the way ends at one that is alive.
+    app.window.held = this.choice.cell
+    this.descend = button('Go down to one of them', () => void this.goDown(), { class: 'main', id: 'go-down' })
+    const free = document.activeElement === document.body || document.activeElement === null || document.activeElement === find('scene')
+    offers.prepend(this.descend)
+    this.marks.button = performance.now()
+    if (free) this.descend.focus({ preventScroll: true })
+  }
+
+  private alone(): void {
+    Opening.remember()
+    this.app.window.held = null
+    this.end()
+  }
+
+  private async goDown(): Promise<void> {
+    const { app } = this
+    this.choice = chooseBody(app, this.lost, this.choice?.cell ?? null) ?? this.choice
+    if (!this.choice) return
+    Opening.remember()
+    this.learn(this.choice)
+    this.phase = 'descent'
+    app.hud.narration.clear()
+    this.offers.replaceChildren()
+    this.marks.down = performance.now()
+    app.window.held = this.choice.cell
+    const skip = (): void => app.finish()
+    app.guided = skip
+    this.stopKeys = this.shell.keys((_, down) => {
+      if (down) skip()
+      return true
+    })
+    find('scene').focus({ preventScroll: true })
+    const landing = await (app.toBody(BigInt(this.choice.id), { durationMs: DESCENT_MS, share: SHARE, shift: AT_THIRD })
+      ?? Promise.resolve<Landing>('interrupted'))
+    app.guided = null
+    this.stopKeys()
+    this.arrived(landing)
+  }
+
+  /** Ask during the way down for what is said beside the body. */
+  private learn({ id, cell }: Choice): void {
+    const world = this.app.world.id
+    this.detail = null
+    this.visits = null
+    this.steps = null
+    const mine = <T>(answer: Promise<T>, use: (value: T) => void): void => {
+      this.asked++
+      void answer.then((v) => { if (this.choice?.id === id) use(v) }, () => {}).finally(() => { this.asked-- })
+    }
+    mine(organism(world, BigInt(id)), (d) => { this.detail = d })
+    mine(ask('GET /api/looks/{world}/{cell}', { world, cell }), (r) => { if (r.ok) this.visits = r.value })
+    mine(ask('GET /api/line/{world}/{id}', { world, id }, { limit: 1 }), (r) => { if (r.ok) this.steps = r.value.steps_back })
+  }
+
+  /** A body that dies on the way is replaced by the next one of the same rule, and the way bends to it. */
+  private watchOver(): void {
+    const { app, choice } = this
+    if (!choice || !app.gone(BigInt(choice.id))) return
+    this.lost.add(choice.id)
+    const next = chooseBody(app, this.lost, choice.cell)
+    if (!next || !app.redirect(BigInt(next.id), SHARE, AT_THIRD, DESCENT_MS)) return
+    this.died = true
+    this.choice = next
+    this.learn(next)
+    app.window.held = next.cell
+  }
+
+  private arrived(landing: Landing): void {
+    const { app, choice } = this
+    this.marks.arrived = performance.now()
+    app.window.held = null
+    if (landing === 'interrupted' || !choice) {
+      this.end()
+      return
+    }
+    this.phase = 'beside'
+    this.start = performance.now()
+    this.paused = 0
+    this.touches = app.nav?.touches ?? 0
+    this.shell.choice = choice
+    const id = BigInt(choice.id)
+    const first = [...(this.died ? [ANOTHER] : []), ...(choice.day ? [] : [AT_NIGHT])]
+    const later = first.length * LATER_MS
+    const body = (): string | null => {
+      const c = app.find(id)
+      return c && bodyLine(choice.id, c.parents.length, bodyLength(c.nodes))
+    }
+    this.script = new Script([
+      ...first.map((text, i): Cue => ({ at: AFTER.body + i * LATER_MS, text: () => text })),
+      {
+        at: AFTER.body + later, text: body,
+        with: () => this.offers.append(button('Why this one?', () => this.shell.open('why', { id: choice.id, cell: choice.cell }), { class: 'plain', id: 'why-this-one' })),
+      },
+      { at: AFTER.time + later, text: () => timeLine(app.now.tick.value, this.detail?.birth_tick ?? null, app.clock.ticksPerSecond) },
+      { at: AFTER.visits + later, text: () => visitsLine(this.visits) },
+      {
+        at: AFTER.line + later, text: () => lineLine(this.steps),
+        with: () => {
+          if (this.sheets.line) this.offers.append(button('Follow it back', () => this.shell.open('line', { id: choice.id }), { class: 'main', id: 'follow-back', 'aria-keyshortcuts': 'L' }))
+        },
+      },
+      { at: AFTER.acts + later, text: () => null },
+    ])
+  }
+
+  private beside(): void {
+    const { app, choice } = this
+    if (choice && app.gone(BigInt(choice.id)) && !this.lost.has(choice.id)) {
+      // Nothing more can be said about it as if it were there.
+      this.lost.add(choice.id)
+      this.say(goneWords(choice.id, null))
+      void ask('GET /api/fate/{world}/{id}', { world: app.world.id, id: choice.id }).then((r) => {
+        if (r.ok && r.value.state !== 'awake') this.say(goneWords(choice.id, r.value))
+      })
+      this.end()
+      return
+    }
+    // A hand on the picture means that the person has taken over.
+    if (this.script.done || this.nothingMore() || (app.nav?.touches ?? 0) !== this.touches || this.shell.selected.value) this.end()
+  }
+
+  /** All sources have answered and none of them gives another sentence: do not let the person wait. */
+  private nothingMore(): boolean {
+    return this.asked === 0 && this.app.hud.narration.now === null && this.script.silent
+  }
+
+  /** The controls come up: first the three acts, then the corners. */
+  private end(): void {
+    if (this.phase === 'over') return
+    if (this.phase === 'edge') this.offers.replaceChildren()
+    this.phase = 'over'
+    this.marks.acts = performance.now()
+    this.shell.reveal('acts')
+    setTimeout(() => {
+      this.marks.corners = performance.now()
+      this.shell.reveal('all')
+    }, this.app.reducedMotion ? 0 : CORNERS_MS)
+  }
+}

@@ -8,42 +8,52 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/src/style.css">
 </head>
-<body>
-  <canvas id="scene" tabindex="0" aria-label="Live view of the planet and its organisms"></canvas>
-  <svg id="marks" aria-hidden="true"></svg>
+<body class="before">
+  <main id="stage" aria-label="Picture">
+    <canvas id="scene" tabindex="0" role="application" aria-label="Live view of the planet and its bodies. Arrow keys move, plus and minus change the scale."></canvas>
+    <canvas id="beside" aria-hidden="true" hidden></canvas>
+    <svg id="marks" aria-hidden="true"></svg>
+    <div id="bodies" role="group" aria-label="Bodies in view, nearest first"></div>
+  </main>
 
   <div id="hud">
     <header class="masthead">
-      <h1>Genesis Observatory</h1>
-      <p class="link" data-link="connecting"><span class="lamp"></span><span id="link-text">Connecting</span></p>
-      <dl class="readings" id="world-readings"></dl>
-      <nav id="places" aria-label="Places" hidden>
-        <h2><button type="button" id="fold-places" aria-expanded="true" aria-controls="place-list">Go to</button></h2>
-        <ul id="place-list"></ul>
+      <h1 class="fades">Genesis Observatory</h1>
+      <p class="link" data-link="connecting"><span class="lamp" aria-hidden="true"></span><span id="link-text">Connecting</span></p>
+      <dl class="readings fades" id="world-readings"></dl>
+      <nav id="places" class="fades" aria-label="Go to" hidden>
+        <button type="button" id="fold-places" aria-expanded="true" aria-controls="place-list">Go to</button>
+        <div id="place-list"></div>
       </nav>
     </header>
 
-    <aside id="card" aria-live="polite" hidden></aside>
+    <nav id="rooms" class="fades" aria-label="Places"></nav>
+
+    <aside id="card" class="fades" aria-label="Selected body" hidden></aside>
+    <div id="sheets"></div>
 
     <footer class="base">
-      <div class="scale" aria-label="Scale bar">
-        <span id="scale-label"></span>
-        <span id="scale-bar"></span>
+      <div class="scale">
+        <div role="img" id="scale" aria-label="Scale bar"><span id="scale-label"></span><span id="scale-bar"></span></div>
+        <button type="button" id="natural" class="fades" hidden></button>
       </div>
-      <dl class="readings here" id="here-readings"></dl>
-      <div class="zoom">
+      <div class="middle">
+        <div id="narration"><p id="sentence"></p></div>
+        <div id="offers"></div>
+        <div id="acts" class="fades" role="group" aria-label="What you can do"></div>
+      </div>
+      <div class="zoom fades">
         <div class="zoom-marks" id="zoom-marks" aria-hidden="true"></div>
-        <input id="zoom" type="range" min="0" max="1" step="0.001" aria-label="Zoom">
-      </div>
-      <div class="switches">
-        <button type="button" id="toggle-texture" aria-pressed="true" title="Grain, ripples, waves and the way clouds are broken up inside a cell: illustrative. The amount of cloud is streamed. Off shows streamed values only, smoothed between cells.">Fine texture</button>
-        <button type="button" id="toggle-lamp" aria-pressed="false" title="Observer lamp beside the camera. It does not touch the world.">Lamp</button>
+        <input id="zoom" type="range" min="0" max="1" step="0.001" aria-label="Scale of the picture">
       </div>
     </footer>
-    <p id="hover" hidden></p>
+    <p id="hover" aria-hidden="true" hidden></p>
   </div>
 
-  <div id="notice" role="status"><p id="notice-text">Connecting to the world server</p><ul id="notice-list"></ul></div>
+  <div id="border" hidden><p id="border-label"></p></div>
+  <div id="prepared" hidden></div>
+  <p id="spoken" class="unseen" role="status" aria-live="polite"></p>
+  <div id="notice"><p id="notice-text" role="status">Connecting to the world server</p><ul id="notice-list"></ul></div>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>
