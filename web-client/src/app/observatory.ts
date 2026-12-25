@@ -118,7 +118,7 @@ export class Observatory {
   /** The view turns with the star, so that the planet turns under it. */
   private outside: { touches: number; subsolar: V3 } | null = null
   /** Counts moves, so that a sequence of stills knows when it is no longer wanted. */
-  private moves = 0
+  moves = 0
   private skipStill: () => void = () => {}
   /** Where the selected or followed bodies were last seen. */
   private readonly seen = new Map<bigint, V3>()

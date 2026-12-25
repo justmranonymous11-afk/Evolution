@@ -318,6 +318,43 @@ async function skipping() {
   const [end] = await play(200, 200)
   check('a key ends the move at its end point', on.phase === 'descent' && end.phase === 'beside' && end.distance < 1, `${on.distance.toFixed(1)} m, then ${end.distance.toFixed(2)} m`)
   check('and does nothing else', (await view()).touches === 0)
+
+  // The body dies while the person is with it: said, and one button leads to the next one.
+  const first = await run('return opening.choice.id')
+  const dies = 'app.lookups.set(BigInt(opening.choice.id), { at: performance.now(), busy: false, cell: opening.choice.cell, gone: true })'
+  await run(dies)
+  await play(1500, 250)
+  const after = await seen()
+  check('a body that dies beside the person: said', after.said?.includes('is not awake') || /^It (died|rests|has)/.test(after.said ?? ''), after.said ?? 'nothing')
+  check('and there is a way to the next one', after.words.includes('Go to another one'), after.words.join(' '))
+  await page.click('#go-to-another')
+  await play(12_000, 250, (f) => f.phase === 'beside')
+  await play(4000, 250)
+  const next = await seen()
+  const second = await run('return opening.choice.id')
+  check('it goes to another body', second !== first && next.shows && next.said?.startsWith('Organism'), `${first}, then ${second}: ${next.said}`)
+  // It may also die later, when the person has the page.
+  await play(30_000, 500, (f) => f.phase === 'over')
+  await run(dies)
+  await play(1500, 250)
+  check('also after the first minute', (await seen()).words.includes('Go to another one'))
+  await page.mouse.move(width / 2, height / 2)
+  await page.mouse.down()
+  await page.mouse.move(width / 2 + 60, height / 2, { steps: 4 })
+  await page.mouse.up()
+  await play(1500, 250)
+  check('and the offer goes when the person goes somewhere else', !(await seen()).words.includes('Go to another one'))
+
+  await fresh()
+  await begin()
+  await play(2500, 250)
+  await bodies()
+  await page.click('#on-my-own')
+  await play(2000, 250)
+  await run(dies)
+  await play(1500, 250)
+  const alone = await seen()
+  check('who looks around alone is not told about a body that was never seen', !alone.words.includes('Go to another one') && !alone.said?.includes('is not awake'), alone.said ?? 'nothing said')
 }
 
 async function still() {

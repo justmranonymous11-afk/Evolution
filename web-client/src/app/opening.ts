@@ -55,7 +55,10 @@ export class Opening {
   private visits: Answer<'GET /api/looks/{world}/{cell}'> | null = null
   private steps: number | null = null
   private touches = 0
+  private moves = 0
   private told = false
+  /** The way on from a body that is gone. */
+  private onward: HTMLButtonElement | null = null
   /** Questions to the server that may still give a sentence. */
   private asked = 0
 
@@ -91,7 +94,11 @@ export class Opening {
 
   step(now: number): void {
     const { app } = this
-    if (this.phase === 'over' || app.shownAt === null) return
+    if (app.shownAt === null) return
+    if (this.phase === 'over') {
+      this.after()
+      return
+    }
     this.start ??= app.shownAt
     this.marks.shown ??= app.shownAt
     if (this.shell.sheetFrame.front) this.paused += now - this.last
@@ -207,6 +214,7 @@ export class Opening {
     this.start = performance.now()
     this.paused = 0
     this.touches = app.nav?.touches ?? 0
+    this.moves = app.moves
     this.shell.choice = choice
     const id = BigInt(choice.id)
     const first = [...(this.died ? [ANOTHER] : []), ...(choice.day ? [] : [AT_NIGHT])]
@@ -236,17 +244,55 @@ export class Opening {
   private beside(): void {
     const { app, choice } = this
     if (choice && app.gone(BigInt(choice.id)) && !this.told) {
-      // Nothing more can be said about it as if it were there.
-      this.told = true
-      this.say(goneWords(choice.id, null))
-      void ask('GET /api/fate/{world}/{id}', { world: app.world.id, id: choice.id }).then((r) => {
-        if (r.ok && r.value.state !== 'awake' && !this.elsewhere) this.say(goneWords(choice.id, r.value))
-      })
+      this.farewell(choice)
       this.end()
       return
     }
     // A hand on the picture means that the person has taken over.
     if (this.script.done || this.nothingMore() || (app.nav?.touches ?? 0) !== this.touches || this.shell.selected.value) this.end()
+  }
+
+  /** Nothing more can be said about a body that is gone as if it were there: what became of it, and a way to the next one. */
+  private farewell(choice: Choice): void {
+    const { app, offers } = this
+    this.told = true
+    this.lost.add(choice.id)
+    this.say(goneWords(choice.id, null))
+    void ask('GET /api/fate/{world}/{id}', { world: app.world.id, id: choice.id }).then((r) => {
+      if (r.ok && r.value.state !== 'awake' && this.choice === choice && !this.elsewhere) this.say(goneWords(choice.id, r.value))
+    })
+    this.onward = button('Go to another one', () => void this.another(), { class: 'main', id: 'go-to-another' })
+    offers.replaceChildren(this.onward)
+  }
+
+  /** The next body by the same rule, in the same place if one is left there, and what is known about it. */
+  private async another(): Promise<void> {
+    const { app, choice } = this
+    const next = chooseBody(app, this.lost, choice?.cell ?? null)
+    this.withdraw()
+    if (!next) return
+    this.choice = next
+    this.died = false
+    this.told = false
+    this.learn(next)
+    find('scene').focus({ preventScroll: true })
+    this.arrived(await (app.toBody(BigInt(next.id), { share: SHARE, shift: AT_THIRD }) ?? Promise.resolve<Landing>('interrupted')))
+  }
+
+  private withdraw(): void {
+    if (this.onward && document.activeElement === this.onward) find('scene').focus({ preventScroll: true })
+    this.onward?.remove()
+    this.onward = null
+  }
+
+  /** The person has the page, but the picture may still hold the body of the opening. */
+  private after(): void {
+    const { app, choice, shell } = this
+    // Whoever looked around alone has not been with it.
+    if (!choice || this.marks.arrived === undefined) return
+    const left = (app.nav?.touches ?? 0) !== this.touches || app.moves !== this.moves || shell.selected.value !== null
+    if (left) this.withdraw()
+    else if (!this.told && app.gone(BigInt(choice.id))) this.farewell(choice)
   }
 
   /** All sources have answered and none of them gives another sentence: do not let the person wait. */
@@ -272,6 +318,8 @@ export class Opening {
       this.app.hud.narration.clear()
       queueMicrotask(() => stop())
     })
+    // After a second body everything is there already.
+    if (this.shell.ready) return
     this.marks.acts = performance.now()
     this.shell.reveal('acts')
     setTimeout(() => {

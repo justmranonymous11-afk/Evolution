@@ -24,7 +24,8 @@ button. The button starts a single move of 14 seconds to a living body: even in 
 distance, horizon in view, through the surface of the sea, with nothing on the page but the scale
 bar. Any key, click or turn of the wheel ends the move at its end point. Beside the body the page says
 which one it is, then hands over: first the three acts, then everything else. With reduced motion the
-move is five stills of 1.6 seconds.
+move is five stills of 1.6 seconds. When the body dies while a person is with it, the page says so and
+offers "Go to another one": the next body by the same rule.
 
 Every sentence has a source (`src/app/words.ts`, `src/app/opening.ts`). When the source has not
 answered at the time of the sentence, the sentence is left out, and nothing takes its place. A server

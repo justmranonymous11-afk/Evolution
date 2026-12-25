@@ -274,6 +274,16 @@ try {
   await reads('#sentence, #offers')
   await shoot('what-is-behind-it', 'What is behind it, and the ways on.')
   await play(30_000, 250, 'shell.ready')
+  // A body can die beside the person. Then the page offers the next one.
+  for (let i = 0; i < 4 && await run('return document.getElementById("go-to-another") !== null'); i++) {
+    await reads('#sentence, #offers')
+    if (i === 0) await shoot('it-died', 'The body died meanwhile. The page says so and offers the next one.')
+    await run('document.getElementById("go-to-another").click()')
+    await play(20_000, 100, beside)
+    await play(4500)
+    await reads('#sentence')
+    await play(30_000, 250, 'opening.phase === "over"')
+  }
   // From here on the clock runs as it does for a person, so that the page measures the real speed of the world.
   await page.clock.resume()
   real = true
@@ -291,8 +301,14 @@ try {
       const seen = app.placed.filter((p) => p.mesh && app.find(p.creature.id)).map((p) => ({ id: Number(p.creature.id), s: app.screenOf(p.centre) }))
         .filter((p) => p.s && p.s.x > 0.05 * w && p.s.x < 0.6 * w && p.s.y > 0.2 * h && p.s.y < 0.75 * h)
       const far = (p) => p.id === opening.choice.id ? -1 : Math.hypot(p.s.x - w / 3, p.s.y - h / 2)
-      const { s } = seen.sort((a, b) => far(a) - far(b))[0]
-      return [s.x, s.y]`)
+      const next = document.getElementById('go-to-another')
+      if (seen.length === 0) next?.click()
+      const s = seen.sort((a, b) => far(a) - far(b))[0]?.s
+      return s ? [s.x, s.y] : null`)
+    if (!at) {
+      await play(15_000)
+      continue
+    }
     await page.mouse.move(at[0], at[1])
     await play(300)
     await page.mouse.click(at[0], at[1])

@@ -378,9 +378,10 @@ export class Shell implements Host {
     const id = this.toKeep()
     this.acts.says('act-keep', id === null ? this.sheets.collection?.title ?? '' : `Organism ${count(id)}`)
     this.trackNatural()
-    // What the opening offered is about its body, and goes with it.
+    // What the opening offered is about its body, and goes with it. When that body is gone the opening offers another.
     const offers = find('offers')
-    if (this.ready && offers.firstChild && this.app.followed !== BigInt(this.choice?.id ?? -1)) offers.replaceChildren()
+    if (this.ready && offers.firstChild && this.app.followed !== BigInt(this.choice?.id ?? -1)
+      && !offers.querySelector('#go-to-another')) offers.replaceChildren()
     if (now - this.listsAt > LISTS_EVERY_MS && !this.app.clock.missing) {
       this.listsAt = now
       void this.lists()
