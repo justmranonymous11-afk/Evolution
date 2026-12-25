@@ -5,7 +5,7 @@ use axum::{
         ws::{Message, WebSocketUpgrade},
         Path, Query, Request, State,
     },
-    http::{HeaderMap, StatusCode, Uri},
+    http::{header, HeaderMap, StatusCode, Uri},
     middleware::{from_fn_with_state, Next},
     response::{IntoResponse, Response},
     routing::{any, get, post},
@@ -166,6 +166,7 @@ struct App {
     visits: Gate,
     /// The chain of the people log is computed again by one at a time.
     checks: Gate,
+    question: question::Kept,
     /// Put together once, at the start.
     about: Bytes,
     prepared: Vec<Value>,
@@ -1245,18 +1246,25 @@ async fn question_of(
     State(s): State<Arc<App>>,
     Path(world): Path<String>,
     Query(q): Query<Words>,
-) -> Result<Json<Value>, Refusal> {
+) -> Result<impl IntoResponse, Refusal> {
     let w = asked(&s, &world, &q)?;
-    let records = s.records.clone();
+    let state = s.clone();
     let answer = tokio::task::spawn_blocking(move || {
+        let records = &state.records;
         let own = match w.slot {
             Some(_) => records.reader(w.id, w.view.tick)?.tests(w.id, w.view.tick)?,
             None => vec![],
         };
         let runs = w.slot.as_deref().is_some_and(|slot| !slot.is_stopped());
-        Ok(Ok(question::answer(w.id, &w.origin, w.view.tick, runs, &own)?))
+        state.question.answer(w.id, &w.origin, w.view.tick, runs, &own)
     });
-    answered(&s, answer.await.map_err(anyhow::Error::from).flatten())
+    match answer.await.map_err(anyhow::Error::from).flatten() {
+        Ok(text) => Ok(([(header::CONTENT_TYPE, "application/json")], text)),
+        Err(e) => {
+            s.complain("the family record", &e);
+            Err(Why::record_offline.into())
+        }
+    }
 }
 
 async fn swim_test(State(s): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Value>, Refusal> {
@@ -2292,6 +2300,8 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
+        // Everything that answers readers runs there. The worlds have threads of their own.
+        .on_thread_start(jobs::give_way)
         .build()?;
     let result = runtime.block_on(run());
     // Dropping the runtime would wait for background work however long it takes.
@@ -2372,13 +2382,17 @@ async fn run() -> Result<()> {
             db.head(0)?
         );
     }
-    let original = db.restore(0, db.head(0)?)?;
+    // Restored only for copies: a grown world takes minutes to step from its last full copy to its head.
+    let mut original = None;
     let mut new_virus = false;
     for id in 1..=a.forks {
         if db.ids()?.iter().any(|r| r.0 == id) {
             continue;
         }
-        let mut w = original.clone();
+        if original.is_none() {
+            original = Some(db.restore(0, db.head(0)?)?);
+        }
+        let mut w = original.clone().context("no world 0")?;
         let name = match id {
             1 => {
                 w.clocks.geo_accel = 200_000;
@@ -2426,18 +2440,22 @@ async fn run() -> Result<()> {
     recorder.mend();
 
     // Pre-warm worker pool, priority-flood scratch memory, and compressor arenas before HTTP ready.
-    prewarm_runtime(&original);
+    let main = &worlds.first().context("the database has no world")?.world;
+    prewarm_runtime(main);
 
     let (requests, incoming) = mpsc::sync_channel(8);
     let owner_key = std::env::var(access::OWNER_ENV).ok();
-    let about = about::about(&original)?.to_string().into();
+    let about = about::about(main)?.to_string().into();
     let prepared = about::prepared(&a.checkpoints).unwrap_or_else(|e| {
         eprintln!("[world-server] the list of prepared worlds cannot be read: {e:#}");
         vec![]
     });
     let people = Arc::new(People::open(&a.people.clone().unwrap_or_else(|| people::path_of(&a.db))));
     let (lines, copies, stop) = (people.clone(), records.clone(), Stop::on(&halt));
-    std::thread::spawn(move || lines.follow_lines(&copies, &stop));
+    std::thread::spawn(move || {
+        jobs::give_way();
+        lines.follow_lines(&copies, &stop);
+    });
     let state = Arc::new(App {
         requests,
         rate: a.ticks_per_second,
@@ -2458,8 +2476,9 @@ async fn run() -> Result<()> {
         log_changes: Semaphore::new(OPEN_CHANGES),
         opened: Mutex::new(None),
         records,
-        visits: Gate::new(&halt),
-        checks: Gate::new(&halt),
+        visits: Gate::of_readers(&halt),
+        checks: Gate::of_readers(&halt),
+        question: question::Kept::default(),
         about,
         prepared,
         people,

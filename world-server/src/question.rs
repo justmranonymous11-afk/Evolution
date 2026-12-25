@@ -6,7 +6,10 @@
 use crate::{about, record::Origin};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, sync::OnceLock};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 const SCORES: &str = include_str!("../../artifacts/swim_scores.jsonl");
 /// The present way of testing and the day it was changed. Since `UNCHANGED_SINCE` the bars are the
@@ -61,8 +64,29 @@ pub fn is_stored(id: &str) -> bool {
     stored().iter().any(|t| t["id"] == id)
 }
 
-/// `GET /api/question/{world}`. `own`: the tests of this world, newest first. `runs`: it goes on.
-pub fn answer(world: u32, origin: &Origin, tick: u64, runs: bool, own: &[Value]) -> Result<Value> {
+/// The newest answer as text, without its tick, and for which world, state and number of tests it holds.
+/// Nothing else in it changes, and it is long.
+#[derive(Default)]
+pub struct Kept(Mutex<Option<(String, bool, usize, Arc<str>)>>);
+
+impl Kept {
+    /// `GET /api/question/{world}`. `own`: the tests of this world, newest first. `runs`: it goes on.
+    pub fn answer(&self, world: u32, origin: &Origin, tick: u64, runs: bool, own: &[Value]) -> Result<String> {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let text = match &*kept {
+            Some((key, was, n, text)) if (key, *was, *n) == (&origin.key, runs, own.len()) => text.clone(),
+            _ => {
+                let text: Arc<str> = answer(world, origin, runs, own)?.to_string().into();
+                *kept = Some((origin.key.clone(), runs, own.len(), text.clone()));
+                text
+            }
+        };
+        drop(kept);
+        Ok(format!("{{\"tick\":{tick},{}", &text[1..]))
+    }
+}
+
+fn answer(world: u32, origin: &Origin, runs: bool, own: &[Value]) -> Result<Value> {
     let bars = Bars::read()?;
     let known = |t: &Value, key: Option<&str>| {
         let mut t = t.clone();
@@ -106,7 +130,6 @@ pub fn answer(world: u32, origin: &Origin, tick: u64, runs: bool, own: &[Value])
     Ok(json!({
         "world": world,
         "world_key": origin.key,
-        "tick": tick,
         "bars": {
             "speed_over_drift_above": bars.speed,
             "steering_gain_mm_above": bars.gain_mm,
@@ -160,7 +183,7 @@ mod tests {
 
     #[test]
     fn the_answer_counts_worlds_and_not_tests() {
-        let a = answer(0, &origin(), 90_000, true, &[]).unwrap();
+        let a = answer(0, &origin(), true, &[]).unwrap();
         assert_eq!(a["bars"]["speed_over_drift_above"], 3.0);
         assert_eq!((&a["bars"]["steering_gain_mm_above"], &a["bars"]["drift_mm_s"]), (&json!(0.0), &json!(5)));
         assert_eq!((&a["here"]["state"], &a["here"]["newest_test"]), (&json!("not_tested_yet"), &Value::Null));
@@ -178,7 +201,7 @@ mod tests {
                    "bodies": 32, "group_rule": 1, "not_counted": null, "repeat_of": repeat, "has_paths": false})
         };
         let own = [test("7-2-r", 2, -1.0, json!("7-2")), test("7-2", 2, 1.0, Value::Null)];
-        let a = answer(0, &origin(), 90_000, true, &own).unwrap();
+        let a = answer(0, &origin(), true, &own).unwrap();
         assert_eq!((&a["counted"]["worlds"], &a["counted"]["passed"]), (&json!(3), &json!(1)));
         assert_eq!((&a["counted"]["fastest"], &a["here"]["state"]), (&json!("7-2"), &json!("tested")));
         let here = a["tests"].as_array().unwrap().iter().filter(|t| t["this_world"] == true);
@@ -188,8 +211,25 @@ mod tests {
         nobody["speed_over_drift"] = Value::Null;
         nobody["steering_gain_mm"] = Value::Null;
         let nobody = [nobody];
-        assert_eq!(answer(0, &origin(), 9, true, &nobody).unwrap()["here"]["state"], "nobody_fits");
-        assert_eq!(answer(0, &origin(), 9, false, &nobody).unwrap()["here"]["state"], "not_testable");
+        assert_eq!(answer(0, &origin(), true, &nobody).unwrap()["here"]["state"], "nobody_fits");
+        assert_eq!(answer(0, &origin(), false, &nobody).unwrap()["here"]["state"], "not_testable");
         assert!(is_stored("20261224-40000-f15-own_settings") && !is_stored("7-2"));
+    }
+
+    #[test]
+    fn a_kept_answer_is_the_one_that_would_be_made_now() {
+        let (kept, here) = (Kept::default(), origin());
+        let says = |origin: &Origin, tick, runs, own: &[Value]| -> Value {
+            serde_json::from_str(&kept.answer(0, origin, tick, runs, own).unwrap()).unwrap()
+        };
+        let own = [json!({"id": "own", "tick": 9, "seed": 7, "bodies": 0, "not_counted": null})];
+        let other = Origin::new(8, &"cd".repeat(32), 0, std::time::SystemTime::now());
+        for (origin, tick, runs, own) in
+            [(&here, 5, true, &own[..0]), (&here, 6, true, &own[..0]), (&here, 9, true, &own), (&here, 9, false, &own), (&other, 9, false, &own)]
+        {
+            let mut now = answer(0, origin, runs, own).unwrap();
+            now["tick"] = tick.into();
+            assert_eq!(says(origin, tick, runs, own), now);
+        }
     }
 }

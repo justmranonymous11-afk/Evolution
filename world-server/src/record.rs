@@ -1267,6 +1267,7 @@ impl Writer {
                 Message::Mend => {
                     let writer = self.clone();
                     std::thread::spawn(move || {
+                        jobs::give_way();
                         if let Err(e) = writer.mend() {
                             // A stop is no fault: the next start goes on where this one ended.
                             if writer.stop.check().is_ok() {

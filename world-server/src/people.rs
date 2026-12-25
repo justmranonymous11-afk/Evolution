@@ -1211,7 +1211,7 @@ impl People {
         // By world: the key, and what its lines were when they were last counted.
         let mut lines = BTreeMap::<u32, (String, Lines)>::new();
         let mut seen = BTreeMap::new();
-        while stop.check().is_ok() {
+        while !self.is_offline() && stop.check().is_ok() {
             for (world, tick) in records.new_copies(&seen, Duration::from_secs(1)) {
                 let Some(origin) = records.origin(world) else { continue };
                 let known = lines.entry(world).or_default();

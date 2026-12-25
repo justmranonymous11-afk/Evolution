@@ -1318,9 +1318,22 @@ fn recording_costs_the_simulation_less_than_one_percent() {
         let mut db = History::open(&path).unwrap();
         db.create(0, "canonical", &plain).unwrap();
         let (recorder, records, mut recorded) = take_up(&path, &mut db, true, false);
-        let (mut without, mut with, mut own) = (0.0, 0.0, 0.0);
+        let (mut without, mut with, mut own, mut watching) = (0.0, 0.0, 0.0, 0.0);
         let mut shares = vec![];
+        // As many watches as the server follows at once.
+        let log = People::open(&people::path_of(&path));
+        let origin = records.origin(0).unwrap();
+        let mut followed = vec![];
         for pair in 0..pairs {
+            if pair % 4 == 0 {
+                followed.drain(..).for_each(|f: watch::Followed| f.end());
+                let view = View::new(recorded.clone(), 0);
+                let here = Here { world: 0, origin: &origin, now: &view, runs: true, prepared: false };
+                for n in 0..watch::MOST {
+                    told(log.open_watch(&here, &author((pair + n) as u8), None)).unwrap();
+                }
+                log.watched.take(&mut followed);
+            }
             let mut legs = [0.0; 2];
             for leg in [pair % 2, 1 - pair % 2] {
                 let start = cpu();
@@ -1334,7 +1347,10 @@ fn recording_costs_the_simulation_less_than_one_percent() {
                         recorded.step().unwrap();
                         let before = cpu();
                         rows.observe(&recorded);
-                        own += cpu() - before;
+                        let between = cpu();
+                        followed.iter_mut().for_each(|f| f.observe(&recorded));
+                        own += between - before;
+                        watching += cpu() - between;
                     }
                     let before = cpu();
                     recorder.rows(0, rows);
@@ -1375,6 +1391,12 @@ fn recording_costs_the_simulation_less_than_one_percent() {
         println!(
             "median difference of the pairs {:+.3} %",
             100.0 * shares[shares.len() / 2]
+        );
+        println!(
+            "following {} bodies {:.2} us a tick, {:.4} %",
+            followed.len(),
+            1e6 * watching / ticks,
+            100.0 * watching / without
         );
         println!(
             "own time of recording {:.2} us a tick, {:.4} %",

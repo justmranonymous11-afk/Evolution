@@ -757,7 +757,7 @@ impl Tree {
         }
         let m = SKETCH as f32;
         let size = |groups: [u8; SKETCH]| {
-            let sum: f32 = groups.iter().map(|&g| (-f32::from(g)).exp2()).sum();
+            let sum: f32 = groups.iter().map(|&g| half_to_the(g)).sum();
             let empty = groups.iter().filter(|&&g| g == 0).count() as f32;
             match 0.709 * m * m / sum {
                 few if few < 2.5 * m && empty > 0.0 => m * (m / empty).ln(),
@@ -766,6 +766,11 @@ impl Tree {
         };
         then.into_iter().map(size).collect()
     }
+}
+
+/// 2 to the power of -`n`, for `n` up to 126. `exp2` gives the same, but took most of the time of a count.
+fn half_to_the(n: u8) -> f32 {
+    f32::from_bits((127 - u32::from(n)) << 23)
 }
 
 /// Values of the bodies that are still needed. Places are used again.
@@ -872,6 +877,11 @@ mod tests {
         all.sort_by_key(|&(k, n)| (std::cmp::Reverse(n), k));
         all.truncate(LINES);
         (left, all)
+    }
+
+    #[test]
+    fn powers_of_two_are_exact() {
+        assert!((0..=126u8).all(|n| half_to_the(n).to_bits() == (-f32::from(n)).exp2().to_bits()));
     }
 
     #[test]
