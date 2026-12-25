@@ -1,4 +1,7 @@
-/** The sentences the frame itself says. Each is made from measured values, and is null while one is missing. */
+/**
+ * The sentences the frame itself says. Each is made from measured values, and is null while one is missing.
+ * Each stands alone over the picture, so whatever it speaks of is named in it or is what the picture shows.
+ */
 import { formatLength } from '../camera/scale'
 import { count } from '../hud/dom'
 import { type Answer, fateWords, fill, REFUSALS } from '../net/contract'
@@ -20,7 +23,7 @@ export function planetSize(radiusM: number): string {
 }
 
 export const foundersLine = (founders: number | null): string | null => founders === null
-  ? null : `People wrote its physics and placed ${some(founders, 'single cell', 'single cells')}. Nobody has designed a body since.`
+  ? null : `People wrote this planet's physics and placed ${some(founders, 'single cell', 'single cells')}. Nobody has designed a body since.`
 
 export interface Held {
   tick: number
@@ -33,11 +36,11 @@ export const heldLine = (h: Held | null): string | null => {
   if (h === null || h.living === 0) return null
   const living = some(h.living, 'living body', 'living bodies')
   return h.dormant === null
-    ? `At tick ${count(h.tick)} it held ${living}.`
-    : `At tick ${count(h.tick)} it held ${living} and ${count(h.dormant)} dormant ${h.dormant === 1 ? 'one' : 'ones'}.`
+    ? `At tick ${count(h.tick)} of its time this planet held ${living}.`
+    : `At tick ${count(h.tick)} of its time this planet held ${living} and ${count(h.dormant)} dormant ${h.dormant === 1 ? 'one' : 'ones'}.`
 }
 
-export const GOES_ON = 'It goes on whether anybody looks or not.'
+export const GOES_ON = 'This world goes on whether anybody looks or not.'
 
 /** For a world in which nobody is awake; null while somebody is, or while nothing is known. */
 export function emptyLine(h: Held | null): string | null {
@@ -65,7 +68,7 @@ export function timeLine(tick: number, birthTick: number | null, speed: number |
     const faster = `It lives ${times < 10 ? Number(times.toPrecision(2)) : Math.round(times)} times faster than you do.`
     return alive === null ? faster : `${alive} ${faster}`
   }
-  return alive && `${alive} One such second takes ${seconds(t.one_takes_s)} here.`
+  return alive && `${alive} One such second takes ${seconds(t.one_takes_s)} to watch.`
 }
 
 export const dateOf = (utc: string): string =>
@@ -73,24 +76,27 @@ export const dateOf = (utc: string): string =>
 
 export function visitsLine(l: Answer<'GET /api/looks/{world}/{cell}'> | null): string | null {
   if (l === null) return null
-  if (l.visits === 0) return `Nobody has looked at this place since the log began on ${dateOf(l.log_began_utc)}.`
+  if (l.visits === 0) return `Nobody has looked at this place since visits were first counted, on ${dateOf(l.log_began_utc)}.`
   const last = l.last_utc === null ? '' : ` The last was on ${dateOf(l.last_utc)}.`
-  return `${l.visits === 1 ? '1 visit has' : `${count(l.visits)} visits have`} looked here.${last}`
+  return `People looked at this place in ${some(l.visits, 'visit', 'visits')} before this one.${last}`
 }
 
 /** `steps` counts the parents on record, from the body to where the record ends. */
 export const lineLine = (steps: number | null): string | null => steps === null || steps === 0
-  ? null : `Behind it is a line of parents without a gap. ${count(steps)} of them ${steps === 1 ? 'is' : 'are'} on record.`
+  ? null : `Behind this body is a line of parents without a gap. ${count(steps)} of them ${steps === 1 ? 'is' : 'are'} on record.`
 
 /** Why the body beside the camera is not the one the way down began with. A body can also have fallen dormant. */
 export const anotherWords = (state: string | null): string =>
-  `The first one ${state === 'dead' ? 'died on the way down' : state === 'dormant' ? 'fell dormant on the way down' : 'is no longer awake'}. This is another.`
-export const AT_NIGHT = 'It is night here. The lamp is ours and does not touch the world.'
+  `The body chosen for you ${state === 'dead' ? 'died on the way down' : state === 'dormant' ? 'fell dormant on the way down' : 'is no longer awake'}. This is another one.`
+export const AT_NIGHT = 'It is night here. The lamp is on the camera and does not touch the world.'
 export const NO_WEBGL = 'This browser cannot draw the planet. Everything measured is still here.'
 
-/** What became of a body that is no longer in the picture. A server without the record can only say that it is not awake. */
+/**
+ * What became of a body that is no longer in the picture, by its name: "it" would point to nothing there.
+ * A server without the record can only say that it is not awake.
+ */
 export const goneWords = (id: number, fate: Fate | null): string =>
-  fate !== null && fate.state !== 'awake' ? fateWords(fate).join(' ') : fill(REFUSALS.not_awake.text, { id })
+  fate !== null && fate.state !== 'awake' ? fateWords(fate).join(' ').replace(/^It /, `Organism ${count(id)} `) : fill(REFUSALS.not_awake.text, { id })
 
 type PreparedWorld = Answer<'GET /api/prepared'>['items'][number]
 /** What people did in the open prepared world. Null when the list does not have it: another world's story would be false here. */

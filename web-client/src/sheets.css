@@ -159,6 +159,7 @@ p.line-said.more { margin-top: 0.25rem; }
   width: 100%; min-height: max(2.2rem, 24px); padding: 0.45rem 0.6rem; border: 1px solid var(--rule); border-radius: 4px; background: rgb(4 8 11 / 0.5); resize: vertical;
   font: italic 400 1.1rem/1.4 var(--serif); color: var(--person); caret-color: var(--person);
 }
+.field :read-only { border-color: var(--line); resize: none; }
 .field-note { min-height: 1.2em; font-size: 0.85rem; color: var(--quiet); }
 
 .lead { font: 400 1.25rem/1.42 var(--serif); font-variant-numeric: tabular-nums; text-wrap: pretty; }

@@ -3,8 +3,8 @@ import type { WatchCounts } from '../../src/net/contract'
 import type { Host, Nearby } from '../../src/sheets/host'
 import { countLooks, isLook } from '../../src/sheets/looks'
 import {
-  aboutSeconds, type Answered, beginTick, CHOICES, COUNT, diedWords, DISAGREE, drawWords, fromAbove, fromTheSide, heightWords, leftOut, limitOf, LIMIT,
-  LOG_AWAY, MEASURED, OFFER, OFFER_HERE, diedBefore, passed, pathWords, PAUSED, WHY,
+  aboutSeconds, type Answered, beginTick, CHOICES, COUNT, diedBefore, diedWords, DISAGREE, drawWords, firstTick, fromAbove, fromTheSide, heightWords, LATE,
+  leftOut, limitFrom, limitOf, LIMIT, LOG_AWAY, MEASURED, OFFER, OFFER_HERE, type Opened, passed, pathWords, PAUSED, WHY,
 } from '../../src/sheets/watch_model'
 import { People } from '../../src/net/people'
 import answered from '../fixtures/observatory/watch.answered.json'
@@ -48,6 +48,18 @@ describe('the words of a watch', () => {
     expect(limitOf(counts({ moved_by_itself: 1, water_carried_it: 200 }))).toBeNull()
   })
 
+  it('take the limit from nothing but the watches that were drawn from all', () => {
+    // A server without these counts gives no limit, however many watches it has.
+    expect(limitOf(null)).toBeNull()
+    expect(limitFrom(counts({ water_carried_it: 104, did_not_move: 52 }), counts({ water_carried_it: 118, did_not_move: 61 })))
+      .toBe('It is computed from 156 of these 179 watches: those whose body was drawn from all that were awake, each body once.')
+    expect(limitFrom(counts({ did_not_move: 40 }), counts({ did_not_move: 40, not_finished: 3 }))).toBeNull()
+  })
+
+  it('say that an answer came too late to count', () => {
+    expect(LATE).toBe('Your answer came more than 30 minutes after the watch was opened. It is in the log, but it came too late to count.')
+  })
+
   it('print beside the count what it leaves out', () => {
     expect(leftOut(counts({ could_not_tell: 20, not_finished: 9, died: 3 }))).toBe('Not counted here: 20 could not tell, 9 not finished, 3 died while they were watched.')
     expect(leftOut(counts({ water_carried_it: 5 }))).toBeNull()
@@ -80,7 +92,15 @@ describe('the two ways', () => {
     expect(s.water[last][0]).toBeGreaterThan(0)
     expect(s.water[last][0]).toBeCloseTo(Math.hypot(m.water_path_mm[last][0], m.water_path_mm[last][1]), 1)
   })
-  it('start at the tick the person sees, never before the draw', () => {
+  it('start at the first tick that is measured or later, not at the draw', () => {
+    const o = opened.answer as unknown as Opened
+    expect(firstTick({ ...o, begin_from_tick: o.draw.tick + 12 })).toBe(o.draw.tick + 12)
+    // Nobody was awake there any more, so there is nothing to watch.
+    expect(firstTick({ ...o, begin_from_tick: null })).toBeNull()
+    // A server from before says neither.
+    expect(firstTick({ ...o, begin_from_tick: null, draw: { ...o.draw, secret_seq: null, secret_hash: null } })).toBe(o.draw.tick)
+  })
+  it('start at the tick the person sees', () => {
     expect(beginTick(100, 90.5)).toBe(100)
     expect(beginTick(100, 110.2)).toBe(111)
     expect([passed(100, 90, 256), passed(100, 228, 256), passed(100, 999, 256)]).toEqual([0, 0.5, 1])

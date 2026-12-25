@@ -1,4 +1,4 @@
-/** "Why this one?" and the choice behind it: the body the opening goes down to. */
+/** "Why this body?" and the choice behind it: the body the opening goes down to. */
 import type { Observatory } from './observatory'
 import { bestPatch } from './framing'
 import { make } from '../hud/dom'

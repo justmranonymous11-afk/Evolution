@@ -1,19 +1,19 @@
 /** The log (plan, section 7.2): what changed since the last visit, then every entry, newest first. */
 import { make } from '../hud/dom'
 import { type Entry, LOG_KINDS, type LogKind, NAME_MAX, WORDS_MAX } from '../net/contract'
-import { type Marks, marks, type People, people, tidy, type Visits, visits } from '../net/people'
+import { type Marks, marks, Once, type People, people, tidy, type Visits, visits } from '../net/people'
 import type { Host, Sheet, SheetArguments, SheetName, Stop } from './host'
 import {
-  checkWords, dayWords, EMPTY, entryWords, HEAD, joinedDays, KIND_WORDS, type LogPage, rowsOf, WAITS, waitsUnseen,
+  ABOUT_KEY, checkWords, dayWords, deletedWords, EMPTY, entryWords, HEAD, HEAD_ONE, joinedDays, KIND_WORDS, type LogPage, NO_PERSON, nobodyWrote, rowsOf,
+  WAITS, waitsUnseen,
 } from './log_model'
 import { personWords, WAITING, wordField } from './person'
 import { showSince } from './since'
-import { empty, maybeStored, UNSURE, unread, waiting, whyNotStored, whyUnread } from './states'
+import { empty, unread, waiting, whyNotStored, whyUnread } from './states'
 import { clockOf, counted, dateOf, n, sentence } from './words'
 
 const PAGE = 50
 const NO_NOTES = 'Notes can be written on the main world, by a person.'
-const ABOUT_KEY = 'The log knows this browser only by a random key that it keeps here. No name, account or address is stored.'
 const SURE = 'This deletes everything you wrote with this browser: names, notes and signatures. The entries stay, without words. It cannot be undone.'
 
 export function logSheet(has: (sheet: SheetName) => boolean, log: People = people, own: Marks = marks, seen: Visits = visits): Sheet<'log'> {
@@ -147,8 +147,7 @@ class LogView {
       this.from = null
       void this.load(null)
     }
-    /** The last answer was lost: the log is asked before anything is sent again. */
-    let unsure = false
+    const entry = new Once(this.log, 'POST /api/notes')
     const send = async (): Promise<void> => {
       const text = tidy(words.input.value, WORDS_MAX)
       if (go.disabled) return
@@ -159,19 +158,12 @@ class LogView {
       }
       go.disabled = true
       said.textContent = 'Waiting for the log'
-      const entry = unsure ? await this.log.stored((e) => e.kind === 'note' && e.world_key === key && e.tick === tick && e.cell === cell
-        && e.organism === organism && e.data.about_seq === about && e.words.text === text) : null
-      if (entry) {
-        if (!this.gone.signal.aborted) stored(entry.seq)
-        return
-      }
-      const got = entry === undefined ? { state: 'offline' } as const
-        : await this.log.send('POST /api/notes', { world: world.id, world_key: key, tick, cell, organism, about_seq: about, text, signed: tidy(signed.input.value, NAME_MAX) })
+      const got = await entry.send({ world: world.id, world_key: key, tick, cell, organism, about_seq: about, text, signed: tidy(signed.input.value, NAME_MAX) })
       if (this.gone.signal.aborted) return
       if (got.state !== 'answered') {
-        // The words stay in the field.
-        unsure = maybeStored(got)
-        said.textContent = unsure ? UNSURE : whyNotStored(got)
+        // The words stay in the field. Those that may be stored already cannot be changed any more.
+        for (const f of [words, signed]) f.input.readOnly = entry.unsure
+        said.textContent = whyNotStored(got, entry.unsure)
         go.textContent = 'Retry'
         go.disabled = false
         go.focus({ preventScroll: true })
@@ -200,17 +192,18 @@ class LogView {
     const page = got.value
     this.pages.push(page)
     const none = page.total === 0
+    const unwritten = nobodyWrote(page)
     this.tools.hidden = false
-    this.kinds.hidden = none
-    this.head.replaceChildren(...(none ? [] : sentence(HEAD, { total: n(page.total), date: dateOf(page.log_began_utc) })))
+    this.kinds.hidden = unwritten
+    this.head.replaceChildren(...(none ? [] : sentence(page.total === 1 ? HEAD_ONE : HEAD, { total: n(page.total), date: dateOf(page.log_began_utc) })))
     this.rows(before)
-    this.foot.replaceChildren(...(none ? [empty(EMPTY)] : this.list.childElementCount === 0 ? [empty('No entry of this kind.')] : []),
+    this.foot.replaceChildren(...(none || unwritten ? [empty(none ? EMPTY : NO_PERSON)] : this.list.childElementCount === 0 ? [empty('No entry of this kind.')] : []),
       ...(page.next_before === null ? [] : [button('Show older entries', () => void this.older(page.next_before as number))]),
       ...(this.from === null ? [] : [button('Go to the newest', () => {
         this.from = null
         void this.load(null)
       })]))
-    if (!none && this.yours.hidden) this.mine()
+    if (!unwritten && this.yours.hidden) this.mine()
   }
 
   private async older(before: number): Promise<void> {
@@ -339,7 +332,7 @@ class LogView {
         said.textContent = whyUnread(got)
         return
       }
-      said.textContent = got.value.deleted === 0 ? 'There were no words of yours in the log.' : `The words of ${counted(got.value.deleted, 'entry', 'entries')} are deleted. The entries stay, and the chain still holds.`
+      said.textContent = deletedWords(got.value)
       await this.load(null)
     }
     plain()

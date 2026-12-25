@@ -25,15 +25,16 @@ distance, horizon in view, through the surface of the sea, with nothing on the p
 bar. Any key, click or turn of the wheel ends the move at its end point. Beside the body the page says
 which one it is, then hands over: first the three acts, then everything else. With reduced motion the
 move is five stills of 1.6 seconds. When the body dies while a person is with it, the page says so and
-offers "Go to another one": the next body by the same rule.
+offers "Go to another body": the next body by the same rule.
 
-Every sentence has a source (`src/app/words.ts`, `src/app/opening.ts`). When the source has not
+Every sentence has a source (`src/app/words.ts`, `src/app/opening.ts`), stands alone on the screen and
+names what it speaks of: the button and a sentence can be read in any order. When the source has not
 answered at the time of the sentence, the sentence is left out, and nothing takes its place. A server
 without `/api/status`, `/api/looks` or `/api/line` therefore gives a shorter minute, not a wrong one.
 Browsers driven by a program skip it unless `opening=1` is given; so does a prepared world.
 
 Which body: the liveliest patch of sunlit, shallow bed, and there the body with the most parts, among equals the
-last one born (`src/app/why.ts`). "Why this one?" says so on the page, and how many parts a typical body has.
+last one born (`src/app/why.ts`). "Why this body?" says so on the page, and how many parts a typical body has.
 A body that dies on the way is replaced by the next one of the same rule and the move bends there.
 
 ## The page
@@ -58,6 +59,11 @@ speed and enough was received, and the picture is marked as a recording while it
 invented between two frames beyond the straight line between them.
 
 A prepared world has an amber frame and a sentence that says what a person did to it.
+
+What a person puts into the log (a watch, a kept body, a note) is stored once. When the answer is lost,
+the page says that it may or may not be stored; "Retry" sends the same request with the same id again,
+and the server gives its first answer. Until then the words cannot be changed. A server that has no log
+or no family record leaves the rest of the page as it is: what needs them says that they do not answer.
 
 Sheets come from the table `src/sheets/index.ts`. A sheet that is not in the table has no button, no key
 and no line in the help.

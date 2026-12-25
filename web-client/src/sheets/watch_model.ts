@@ -49,14 +49,23 @@ export const DISAGREE = 'You and the instrument disagree. Both are in the log.'
 
 export const COUNT = 'Watch {number} is in the log. In {moved} of {all} a person saw a body move by itself.'
 
-/** 95 % limit in 100 bodies, only when nobody saw one and at least 30 watches tell. */
-export function limitOf(c: WatchCounts): string | null {
-  const all = watchesThatTell(c)
-  return c.moved_by_itself > 0 || all < 30 ? null : figures(100 * watchLimit(all), 2)
+/**
+ * 95 % limit in 100 bodies, only when nobody saw one and at least 30 watches tell. `lot` are the counts of
+ * the watches whose body was drawn from all that were awake; where a server does not have them there is no limit.
+ */
+export function limitOf(lot: WatchCounts | null): string | null {
+  if (lot === null) return null
+  const all = watchesThatTell(lot)
+  return lot.moved_by_itself > 0 || all < 30 ? null : figures(100 * watchLimit(all), 2)
 }
 export const LIMIT = 'If people miss nothing, fewer than {limit} in 100 living bodies move visibly by themselves (95 % limit).'
-/** The counts do not say which bodies were drawn in one place, and the limit needs draws from all bodies. */
-export const LIMIT_HOLDS = 'Bodies that were drawn in one chosen place are counted too. The limit holds as far as the place makes no difference.'
+/** Which watches the limit comes from, when they are not all of those in the sentence before it. */
+export function limitFrom(lot: WatchCounts, all: WatchCounts): string | null {
+  const [some, every] = [watchesThatTell(lot), watchesThatTell(all)]
+  return some === every ? null : `It is computed from ${n(some)} of these ${n(every)} watches: those whose body was drawn from all that were awake, each body once.`
+}
+
+export const LATE = 'Your answer came more than 30 minutes after the watch was opened. It is in the log, but it came too late to count.'
 
 /** What the count leaves out, with its numbers. */
 export function leftOut(c: WatchCounts): string | null {
@@ -112,8 +121,14 @@ export function fromTheSide(m: Measured): { body: Flat[]; water: Flat[] } {
   return { body: side(m.body_path_mm), water: side(m.water_path_mm) }
 }
 
-/** The tick at which a watch begins: what the person sees, but never before the body was drawn. */
-export const beginTick = (drawn: number, pictureTick: number): number => Math.max(drawn, Math.ceil(pictureTick))
+/**
+ * The first tick whose way is measured, and so the first at which this watch may begin. Null when the body
+ * was not awake any more. A server that names no such tick draws without a secret; there it is the tick of the draw.
+ */
+export const firstTick = (o: Opened): number | null => o.begin_from_tick ?? (o.draw.secret_seq === null ? o.draw.tick : null)
+
+/** The tick at which a watch begins: what the person sees, but never before `first`. */
+export const beginTick = (first: number, pictureTick: number): number => Math.max(first, Math.ceil(pictureTick))
 
 /** 0 to 1 while the ticks pass. */
 export const passed = (from: number, now: number, ticks: number): number => Math.min(1, Math.max(0, (now - from) / ticks))

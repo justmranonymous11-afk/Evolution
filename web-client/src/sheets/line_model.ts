@@ -1,5 +1,5 @@
 /** The line without the page: which copies show which ancestor, where they lie on the thread, what is said. */
-import type { Answer } from '../net/contract'
+import { type Answer, GENES_UNKNOWN, REFUSALS } from '../net/contract'
 import { counted, n } from './words'
 
 export type Line = Answer<'GET /api/line/{world}/{id}'>
@@ -173,13 +173,20 @@ export class Run {
 
 // ---------------------------------------------------------------- words
 
+export const OFFLINE = REFUSALS.record_offline.text
+
 /** Each sentence with {words} for the numbers that open a method sheet. */
 export function stopWords(s: StopAt, line: Line): string[] {
+  const unknown = s.kind !== 'end' && line.steps[s.step]?.birth_genes === 'unknown'
+  return [...placeWords(s, line), ...(unknown ? [GENES_UNKNOWN] : [])]
+}
+
+function placeWords(s: StopAt, line: Line): string[] {
   if (s.kind === 'end') return endWords(line)
   if (s.kind === 'now') {
     // The first cell of a line has nobody behind it.
     if (line.steps_back === 0 && line.end?.kind !== 'record_cut') return endWords(line)
-    return [`Behind it is a line of parents without a gap. {steps} of them ${line.steps_back === 1 ? 'is' : 'are'} on record.`]
+    return [`Behind this body is a line of parents without a gap. {steps} of them ${line.steps_back === 1 ? 'is' : 'are'} on record.`]
   }
   if (s.last) return endWords(line)
   const parts = s.nodes === null ? '' : ', {parts}'

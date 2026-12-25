@@ -3,7 +3,9 @@ import type { Line, StopAt } from '../../src/sheets/line_model'
 import {
   depthAt, endWords, FASTEST, followWords, joined, noBodies, Run, stepAt, stopsOf, stopWords, storedBodyLabel, threadOf, tickAt,
 } from '../../src/sheets/line_model'
+import { GENES_UNKNOWN } from '../../src/net/contract'
 import { CUTS_PER_S } from '../../src/sheets/host'
+import { lineTable } from '../../src/sheets/line'
 import cut from './data/line_continued.json'
 import zero from './data/line_from_zero.json'
 import dormant from '../fixtures/observatory/line.dormant_step.json'
@@ -69,6 +71,18 @@ describe('what is said', () => {
     const s = stopsOf(l).find((o) => o.kind === 'copy' && o.state === 'dormant') as StopAt
     expect(stopWords(s, l)[1]).toMatch(/^It was in place [\d,]+\. Dormant here\. There is no body to show\.$/)
     expect(stopWords(s, l)[0]).not.toContain('{parts}')
+  })
+  it('calls genes that are not known not known', () => {
+    const l = real(cut)
+    const [, own, older] = stopsOf(l)
+    const lost = { ...l, steps: l.steps.map((s, i) => i === older.step ? { ...s, genome_hash: null, birth_genes: 'unknown' as const } : s) }
+    expect(stopWords(older, lost).at(-1)).toBe(GENES_UNKNOWN)
+    expect(stopWords(older, l)).not.toContain(GENES_UNKNOWN)
+    expect(stopWords(own, lost)).not.toContain(GENES_UNKNOWN)
+    const t = lineTable(lost)
+    const at = t.columns.indexOf('Genes at birth')
+    expect(older.step).toBeGreaterThan(own.step)
+    expect([t.rows[own.step][at], t.rows[older.step][at]]).toEqual([l.steps[0].genome_hash?.slice(0, 8), 'not known'])
   })
   it('has the three honest ends', () => {
     expect(endWords(line(founder))[0]).toMatch(/^Organism [\d,]+, tick \{tick\}\. One of \{founders\} single cells placed here by people\.$/)

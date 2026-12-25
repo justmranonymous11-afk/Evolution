@@ -14,7 +14,7 @@ import { FOR_GOOD, type Got, type Records, records } from '../net/records'
 import { figure } from './figure'
 import { type CameraLock, CUTS_PER_S, type Host, type Sheet, type SheetName, type Stop, storedLabel, type WorldRef } from './host'
 import {
-  depthAt, followWords, joined, type Line, noBodies, NOT_IN_COPIES, NOT_LOADED, partsOf, Run, stepAt, type StopAt, stepsBack, stopsOf, stopWords, storedBodyLabel,
+  depthAt, followWords, joined, type Line, noBodies, NOT_IN_COPIES, NOT_LOADED, OFFLINE, partsOf, Run, stepAt, type StopAt, stepsBack, stopsOf, stopWords, storedBodyLabel,
   type Thread, threadOf, tickAt,
 } from './line_model'
 import { noAnswer, waiting } from './states'
@@ -22,7 +22,6 @@ import { n, percent, sentence } from './words'
 
 type Stored = Answer<'GET /api/portrait/{world}/{tick}/{id}'>
 
-const OFFLINE = 'The family record does not answer.'
 const PAGE = 128
 /** Pictures fetched ahead of the stop, and requests at a time. */
 const AHEAD = 14
@@ -662,7 +661,7 @@ function stopLabel(s: StopAt, line: Line): HTMLElement {
 /** Every step with the numbers of the drawing. */
 export const lineTable = (line: Line): Parameters<typeof tableOf>[0] => ({
   caption: `The line behind organism ${n(line.id)}, by the ${line.follow} parent, at tick ${n(line.tick)}`,
-  columns: ['Steps back', 'Organism', 'Born at tick', 'Generation', 'Stored copies'],
-  rows: line.steps.map((s) => [s.step, s.id, s.birth_tick, s.generation,
+  columns: ['Steps back', 'Organism', 'Born at tick', 'Generation', 'Genes at birth', 'Stored copies'],
+  rows: line.steps.map((s) => [s.step, s.id, s.birth_tick, s.generation, s.genome_hash?.slice(0, 8) ?? 'not known',
     s.copies.length === 0 ? null : s.copies.map((c) => `${n(c.tick)}: ${c.state === 'dormant' ? 'dormant' : partsOf(c.nodes ?? 0)}`).join('; ')]),
 })

@@ -1,11 +1,11 @@
 /** Keep (plan, section 7.1): one body is copied into the collection. It changes nothing in the world. */
 import { make } from '../hud/dom'
-import { type Answer, type Entry, fill, geneWords, NAME_MAX, REFUSALS, WORDS_MAX } from '../net/contract'
-import { type Marks, marks, type People, people, tidy } from '../net/people'
+import { type Answer, fill, geneWords, NAME_MAX, REFUSALS, WORDS_MAX } from '../net/contract'
+import { type Marks, marks, Once, type People, people, tidy } from '../net/people'
 import { type Got, type Records, records } from '../net/records'
 import type { Sheet, SheetName, Stop, WorldRef } from './host'
 import { personWords, wordField } from './person'
-import { failed, maybeStored, UNSURE, waiting, whyNotStored } from './states'
+import { failed, waiting, whyNotStored } from './states'
 import { n, sentence } from './words'
 import { figure } from './figure'
 
@@ -13,6 +13,7 @@ type Kept = Answer<'POST /api/specimens'>
 
 const TEXT = 'Its genes, body, place and parents are copied into the collection. This does not help it or harm it. The world does not know. When its line is gone, it can still be tested.'
 const AWAY = 'The log does not answer. Nothing can be kept now.'
+const GONE = 'This body is gone, so it cannot be kept.'
 const NOT_HERE = 'Nothing is kept from this page: a program runs it, or it shows a prepared world.'
 
 export function keepSheet(has: (sheet: SheetName) => boolean, log: People = people, own: Marks = marks, source: Records = records): Sheet<'keep'> {
@@ -71,36 +72,23 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
         const signed = wordField('Signed', NAME_MAX, 1, 'Empty means \u201cunsigned\u201d.', () => void send())
         const go = make('button', { type: 'button', class: 'act main' }, 'Keep it')
         const said = make('p', { class: 'state said', role: 'status' })
-        written = () => [name, seen, signed].some((f) => f.input.value.trim() !== '')
+        const entry = new Once(log, 'POST /api/specimens')
+        written = () => entry.unsure || [name, seen, signed].some((f) => f.input.value.trim() !== '')
         go.addEventListener('click', () => void send())
-        /** The last answer was lost: the log is asked before anything is sent again. */
-        let unsure = false
         const send = async (): Promise<void> => {
           if (go.disabled) return
           go.disabled = true
           said.textContent = 'Waiting for the log'
-          if (unsure) {
-            const entry = await log.stored((e) => e.kind === 'specimen' && e.organism === id && e.world_key === w.key)
-            if (gone.signal.aborted) return
-            if (entry?.kind === 'specimen') {
-              own.add(w.key as string, id, 'kept')
-              found(entry)
-              return
-            }
-            if (entry === undefined) {
-              refused({ state: 'offline' }, go, said)
-              return
-            }
-          }
-          const got = await log.send('POST /api/specimens', {
+          const got = await entry.send({
             world: w.id, world_key: w.key as string, organism: id,
             name: tidy(name.input.value, NAME_MAX), text: tidy(seen.input.value, WORDS_MAX), signed: tidy(signed.input.value, NAME_MAX),
           })
           if (got.state === 'answered') own.add(got.value.world_key, id, 'kept')
           if (gone.signal.aborted) return
-          unsure = got.state !== 'answered' && maybeStored(got)
+          // Words that may be stored already cannot be changed any more.
+          for (const f of [name, seen, signed]) f.input.readOnly = entry.unsure
           if (got.state === 'answered') done(got.value)
-          else refused(got, go, said)
+          else refused(got, entry.unsure, go, said)
         }
         place.replaceChildren(name.root, seen.root, signed.root, make('div', { class: 'bar' }, go), said)
         // The name is the first thing to write, but Enter keeps the body with every field empty too.
@@ -108,8 +96,8 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
       }
 
       /** The form and its words stay when asking again may help. */
-      const refused = (got: Exclude<Got<Kept>, { state: 'answered' }>, go: HTMLButtonElement, said: HTMLElement): void => {
-        const text = maybeStored(got) ? UNSURE : whyNotStored(got)
+      const refused = (got: Exclude<Got<Kept>, { state: 'answered' }>, unsure: boolean, go: HTMLButtonElement, said: HTMLElement): void => {
+        const text = whyNotStored(got, unsure)
         const final = got.state === 'refused' && got.refusal.code !== 'offline' && got.refusal.text_key !== 'log_busy'
         if (!final) {
           said.textContent = text
@@ -120,18 +108,11 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
         }
         const { values, text_key } = got.refusal
         const number = text_key === 'already_kept' && typeof values.number === 'number' ? values.number : null
-        end(text, true, ...(number === null ? [] : collection(number)))
+        end(text_key === 'deaths_not_recorded' ? `${GONE} ${text}` : text, true, ...(number === null ? [] : collection(number)))
       }
 
       const download = (number: number): HTMLElement =>
         make('a', { class: 'act', href: `api/specimen/${number}`, download: `genesis-specimen-${number}.json` }, 'Download')
-
-      /** The first answer was lost on the way, but the log has the specimen. */
-      const found = (e: Extract<Entry, { kind: 'specimen' }>): void => {
-        begun = 'done'
-        const { number } = e.data
-        end(`It is stored: specimen ${n(number)}, entry ${n(e.seq)} of the log.`, true, ...(has('collection') ? collection(number) : []), download(number))
-      }
 
       const done = (k: Kept): void => {
         begun = 'done'

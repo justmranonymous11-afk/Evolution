@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import type { Entry } from '../../src/net/contract'
 import { type Specimen, statusWords } from '../../src/sheets/collection'
-import { checkWords, dayWords, directionWords, EMPTY, entryWords, HEAD, joinedDays, KIND_WORDS, type LogPage, measureValue, rowsOf, waitsUnseen } from '../../src/sheets/log_model'
+import {
+  ABOUT_KEY, checkWords, dayWords, deletedWords, directionWords, EMPTY, entryWords, HEAD, HEAD_ONE, joinedDays, KIND_WORDS, type LogPage, measureValue, nobodyWrote,
+  rowsOf, waitsUnseen,
+} from '../../src/sheets/log_model'
 import { changedOne, drawnOf, followedWords, LITTLE, mostDeaths, type Since, sinceWords, STILL_KEPT } from '../../src/sheets/since_model'
 import { LOG_AWAY } from '../../src/sheets/states'
 import broken from '../fixtures/observatory/log_check.broken.json'
@@ -56,6 +59,31 @@ describe('the entries of the log', () => {
     expect(w.kind === 'watch' && w.data.disagree && entryWords(w).replaceAll('\u00a0', ' ')).toBe('Watch 17 of organism 88,938. A person said: it moved by itself. The instrument: 0 mm by its own force. They disagree.')
   })
 
+  it('say of an answer that came too late that it does not count', () => {
+    const w = entry(465) as Extract<Entry, { kind: 'watch' }>
+    expect(entryWords({ ...w, data: { ...w.data, late: true } })).toMatch(/ They disagree\. The answer came too late to count\.$/)
+    expect(entryWords(w)).not.toContain('late')
+  })
+
+  it('are nobody\'s while there is only the secret of the day', () => {
+    const l = lots.answer as unknown as LogPage
+    const first = { ...l, total: 1, entries: l.entries.slice(1), look_days: [] }
+    expect(nobodyWrote(first)).toBe(true)
+    // More entries than the page shows: looks, or whatever is not on it.
+    expect(nobodyWrote(l)).toBe(false)
+    expect(nobodyWrote(page)).toBe(false)
+    expect(HEAD_ONE).toBe('{total} entry since {date}. Nothing is removed: corrections are new entries.')
+  })
+
+  it('do not promise looks in the file, and say when deleted words are still on a disk', () => {
+    expect(ABOUT_KEY).toContain('Nobody can tell whose they were, so they are not in the file.')
+    expect(deletedWords({ deleted: 0, cleared: false })).toBe('There were no words of yours in the log.')
+    const plain = 'The words of 3 entries are deleted. The entries stay, and the chain still holds.'
+    expect(deletedWords({ deleted: 3, cleared: true })).toBe(plain)
+    expect(deletedWords({ deleted: 3, cleared: null })).toBe(plain)
+    expect(deletedWords({ deleted: 3, cleared: false })).toMatch(/still holds\. Somebody was reading the log at that moment, so a file on the server's disk still has the words\./)
+  })
+
   it('show a waiting note only to its writer', () => {
     const note = entry(468)
     expect(waitsUnseen(note)).toBe(false)
@@ -104,7 +132,7 @@ describe('since you were last here', () => {
       [
         "3,800 were born and 904 died.",
         "Everyone here now comes from 55,921 of the 56,611 who were here when you left.",
-        "Organism 79,644 is awake again.",
+        "Organism 79,644 woke between tick 40,512 and tick 40,576.",
       ]
     `)
     expect(sinceWords(since(little)).map((s) => s.text)).toMatchInlineSnapshot(`
@@ -132,6 +160,9 @@ describe('since you were last here', () => {
     expect(followedWords(followed[1])).toBe('Organism 91 died at tick 8,200. 13 descendants live.')
     expect(changedOne(followed.slice(2))).toBeNull()
     expect(followedWords({ ...followed[2], state: 'dormant' })).toBe('Organism 201 is dormant now. It has the same number and may wake.')
+    expect(followedWords({ ...followed[2], state: 'awake', woke_between: [8192, 8256] })).toBe('Organism 201 woke between tick 8,192 and tick 8,256.')
+    // A server that does not say when.
+    expect(followedWords({ ...followed[2], state: 'awake', woke_between: null })).toBe('Organism 201 is awake again.')
   })
 
   it('draws both columns to one scale and the lines only from the part that remains', () => {

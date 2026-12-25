@@ -30,7 +30,7 @@ export function changedOne(all: Followed[]): Followed | null {
 export function followedWords(f: Followed): string {
   const who = `Organism ${n(f.id)}`
   if (f.state === 'dormant') return `${who} is dormant now. It has the same number and may wake.`
-  if (f.state === 'awake') return `${who} is awake again.`
+  if (f.state === 'awake') return f.woke_between === null ? `${who} is awake again.` : `${who} woke between tick ${n(f.woke_between[0])} and tick ${n(f.woke_between[1])}.`
   const died = f.death === null || f.death.tick === null ? `${who} died.` : `${who} died at tick ${n(f.death.tick)}.`
   if (f.line_ended) return `${died} Its line has ended.`
   const { living } = f.descendants

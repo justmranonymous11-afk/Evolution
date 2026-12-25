@@ -77,7 +77,10 @@ export interface Nearby {
   distance_m: number
   /** Milliseconds in a row at 3 m or nearer. */
   near_ms: number
-  /** The last camera move came from a person, not from a flight or the opening. */
+  /**
+   * True while a person steers, and after a move that began once somebody had used a pointer or a key on this
+   * page. False where the page went before anybody touched it, however long the picture stays there.
+   */
   by_person: boolean
 }
 
@@ -197,7 +200,7 @@ export interface Picture {
 
 /** What each sheet is opened with. `null`: it needs nothing. */
 export interface SheetArguments {
-  /** "Why this one?" of the opening. */
+  /** "Why this body?" of the opening. */
   why: { id: number; cell: number }
   /** `id` and `cell`: the body and the place the number is about, for the address of its raw answer. */
   method: { figure: FigureKey; label: string; value: string; tick: number | null; id?: number; cell?: number }
@@ -295,7 +298,7 @@ export const recordingLabel = (s: Span): string =>
 
 export const storedLabel = (tick: number): string => `Tick ${tick.toLocaleString('en')}. Stored picture, not live.`
 
-/** "It has been alive for {13} seconds of its own time. One such second takes {2.5} seconds here." */
+/** "It has been alive for {13} seconds of its own time. One such second takes {2.5} seconds to watch." */
 export function ownTime(tick: number, birthTick: number, speed: number | null): { alive_s: number; one_takes_s: number | null } {
   return { alive_s: (tick - birthTick) / TICKS_PER_SECOND, one_takes_s: speed ? TICKS_PER_SECOND / speed : null }
 }

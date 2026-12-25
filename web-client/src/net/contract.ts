@@ -1191,7 +1191,7 @@ export const REQUESTS = {
   'POST /api/looks': object({ ...here, visit: hex(16), cell }),
   /** `cell`: choose among the bodies of one place; null for the whole planet. */
   'POST /api/watches': object({ ...once, ...here, cell: orNull(cell) }),
-  /** `to_tick` is null unless the body died or the watch was left. */
+  /** `to_tick` is null unless the body died or the watch was left. Both ticks are null when it was left before it began. */
   'POST /api/watch/{seq}/answer': object({ ...once, answer: oneOf(...WATCH_ANSWERS), from_tick: orNull(tick), to_tick: orNull(tick), text: upTo(WORDS_MAX) }),
   'POST /api/specimens': object({ ...once, ...here, organism: id, name: upTo(NAME_MAX), text: upTo(WORDS_MAX), signed: upTo(NAME_MAX) }),
   'POST /api/notes': object({

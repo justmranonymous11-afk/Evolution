@@ -3,8 +3,8 @@
  * remembers between two visits. No name and no account exist; what is remembered never leaves here
  * except as the questions a sheet asks.
  */
-import { type Address, type Answer, type Check, type Entry, pathOf, REQUESTS, type Request, run, STORED_ONCE } from './contract'
-import { ask, type Fetch, type Got, type Headers, Records } from './records'
+import { type Address, type Answer, type Check, pathOf, REQUESTS, type Request, run, STORED_ONCE } from './contract'
+import { ask, type Fetch, type Got, type Headers, maybeStored, Records } from './records'
 
 export interface Store {
   getItem(name: string): string | null
@@ -56,7 +56,7 @@ export function keyOf(store: Store): string {
 
 type Post = Extract<Address, `POST ${string}`>
 type Whole<A extends Post> = A extends keyof typeof REQUESTS ? Request<A> : null
-/** Without a `request_id` one is made for this one time. Whoever may have to send it again brings one from `newRequest`. */
+/** Without a `request_id` one is made for this one time. What a person may send again goes through `Once`. */
 type Body<A extends Post> = Whole<A> extends { request_id: string } ? Omit<Whole<A>, 'request_id'> & { request_id?: string } : Whole<A>
 
 /** For one entry that a person makes. Sent again with the same one it is stored once, and the first answer comes again. */
@@ -105,13 +105,37 @@ export class People {
     return got as Got<Answer<A>>
   }
 
-  /**
-   * Whether an entry whose answer was lost is in the log after all: the entry, null when it is not, and
-   * undefined while the log does not say. Asked before anything is sent a second time.
-   */
-  async stored(is: (entry: Entry) => boolean): Promise<Entry | null | undefined> {
-    const got = await this.records.get('GET /api/mine', { keep_ms: 0 })
-    return got.state === 'answered' ? got.value.entries.findLast(is) ?? null : undefined
+}
+
+type Stored = Extract<typeof STORED_ONCE[number], Post>
+
+/**
+ * One entry that a person makes. While its answer is lost it may be in the log already. From then on
+ * the same request goes out again, id and words, whatever is asked: the log stores it once and gives
+ * its first answer.
+ */
+export class Once<A extends Stored> {
+  private readonly people: People
+  private readonly address: A
+  private lost: Body<A> | null = null
+
+  constructor(people: People, address: A) {
+    this.people = people
+    this.address = address
+  }
+
+  /** It may be stored, and nobody has said so. */
+  get unsure(): boolean {
+    return this.lost !== null
+  }
+
+  async send(asked: Body<A>, sent: Sent = {}): Promise<Got<Answer<A>>> {
+    const whole = this.lost ?? { request_id: newRequest(), ...asked }
+    const got = await this.people.send(this.address, whole, sent)
+    // A log that is away cannot say whether it has what was sent before. Any other refusal comes after it has looked.
+    const still = this.lost !== null && got.state === 'refused' && got.refusal.code === 'offline'
+    this.lost = still || maybeStored(got) ? whole : null
+    return got
   }
 }
 

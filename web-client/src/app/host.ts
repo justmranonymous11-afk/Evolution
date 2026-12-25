@@ -47,7 +47,7 @@ export class Shell implements Host {
   readonly picture: LivePicture
   readonly shortcuts: Keys
   readonly sheetFrame: SheetFrame
-  /** The body the opening went down to, for "Why this one?". */
+  /** The body the opening went down to, for "Why this body?". */
   choice: Choice | null = null
   /** The interface is up; before that only the opening speaks. */
   ready = false
@@ -197,7 +197,7 @@ export class Shell implements Host {
       })
     } else if (name === 'why') {
       this.show({
-        name, title: 'Why this one?', size: 32, place: null,
+        name, title: 'Why this body?', size: 32, place: null,
         mount: (root) => {
           root.classList.add('words')
           whySheet(root, this.choice, this.app.census && medianParts(this.app.census))

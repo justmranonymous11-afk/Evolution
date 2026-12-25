@@ -15,6 +15,23 @@ const at = (prefix: string, reply: Reply): Route => (path) => path.startsWith(pr
 /** Only for what the page sends. */
 const post = (prefix: string, reply: Reply | ((body: Record<string, unknown>) => Reply)): Route => (path, _, a) =>
   a.method === 'POST' && path.startsWith(prefix) ? typeof reply === 'function' ? reply(a.body ?? {}) : reply : null
+/**
+ * A log that stores what comes, once for each `request_id` as the real one does, and whose first `lost` answers do not arrive.
+ * What it stored lies in `window.stored`.
+ */
+const loses = (prefix: string, reply: Reply | ((body: Record<string, unknown>) => Reply), lost = 1): Route => {
+  const first = new Map<unknown, { asked: string; answer: Reply }>()
+  let left = lost
+  return post(prefix, (body) => {
+    Object.assign(window, { stored: first })
+    const asked = JSON.stringify(body)
+    const known = first.get(body.request_id)
+    if (known && known.asked !== asked) return example('keep.refused_bad_parameter')
+    const answer = known?.answer ?? (typeof reply === 'function' ? reply(body) : reply)
+    first.set(body.request_id, { asked, answer })
+    return left-- > 0 ? 'offline' : answer
+  })
+}
 /** Only until the script says that the fault is over. */
 const until = (route: Route): Route => (...a) => 'mended' in window ? null : route(...a)
 const about = at('api/about', example('about.server'))
@@ -65,9 +82,15 @@ const cases: Case[] = [
   look('watch-gone-uncounted', { arrives: ['gone', 'arrived'], routes: [at('api/organisms/', example('organisms.place'))] }),
   look('watch-no-list', { routes: [until(at('api/organisms/', 'offline')), at('api/organisms/', example('organisms.place'))] }),
   look('watch-died-before', { routes: [at('api/organism/', example('organism.refused_dead')), at('api/fate/', changed('fate.dead', () => ({ death: { tick: 40961, cause: 'senescence' } }))), ...peopleLog] }),
-  // The server stored the answer, but its reply was lost: the example log has it, for the example watch.
-  look('watch-stored-unsaid', { routes: [post('api/watch/', 'offline'), ...peopleLog] }),
-  look('watch-lost', { routes: [until(post('api/watch/', 'offline')), at('api/mine', { status: 200, answer: { exported_utc: '2026-12-25T15:00:00Z', entries: [] } }), ...peopleLog] }),
+  // The server stores the answer, but its reply is lost.
+  look('watch-stored-unsaid', { routes: [loses('api/watch/', answered, 2), ...peopleLog] }),
+  look('watch-opened-unsaid', { routes: [loses('api/watches', example('watch.opened')), ...peopleLog] }),
+  look('watch-never-opened', { routes: [post('api/watches', 'offline'), at('api/organisms/', example('organisms.place')), ...peopleLog] }),
+  look('watch-late', { routes: [post('api/watch/', example('watch.answered_late')), ...peopleLog] }),
+  look('watch-gone-at-once', { routes: [post('api/watches', example('watch.opened_gone')), ...peopleLog] }),
+  look('watch-begins-later', { routes: [post('api/watches', changed('watch.opened', () => ({ begin_from_tick: 41030 }))), ...peopleLog] }),
+  // A server that does not know which bodies were drawn from all that are awake.
+  look('watch-no-lots', { routes: [post('api/watch/', changed('watch.answered_agree', () => ({ counts_by_lot: undefined }))), ...peopleLog] }),
   look('watch-interrupted', { arrives: ['interrupted', 'arrived'] }),
   keeping('keep'),
   keeping('keep-dead', [at('api/fate/', example('fate.dead'))]),
@@ -77,7 +100,9 @@ const cases: Case[] = [
   keeping('keep-limit', [post('api/specimens', example('keep.refused_limit_specimens'))]),
   keeping('keep-busy', [post('api/specimens', example('watch.refused_log_busy'))]),
   keeping('keep-old-server', [at('api/', NOT_HERE)]),
-  keeping('keep-stored-unsaid', [post('api/specimens', 'offline')]),
+  keeping('keep-stored-unsaid', [loses('api/specimens', example('keep.kept'))]),
+  keeping('keep-genes-unknown', [post('api/specimens', example('keep.genes_unknown'))]),
+  keeping('keep-no-deaths', [post('api/specimens', example('keep.refused_deaths_not_recorded'))]),
   wall('collection'), wall('collection-others', [at('api/specimens', example('collection.others_see'))]),
   wall('collection-many', [at('api/specimens', manySpecimens())]),
   wall('collection-empty', [at('api/specimens', example('collection.empty'))]), wall('collection-offline', [at('api/specimens', 'offline')]),
@@ -88,9 +113,12 @@ const cases: Case[] = [
   logs('log-restarted', [sinceRoute('since.refused_world_restarted')], { before: [Z.key, 9000, 30], kept: [5] }),
   logs('log-first-visit'),
   logs('log-broken', [at('api/log/check', example('log_check.broken'))]),
-  logs('log-note-stored-unsaid', [post('api/notes', 'offline'), at('api/mine', changed('mine.export', (m) => ({
-    entries: (m['entries'] as Record<string, unknown>[]).map((e) => e.kind === 'note' ? { ...e, cell: null, words: { ...e.words as object, text: 'Twice.' } } : e),
-  })))]),
+  logs('log-note-stored-unsaid', [loses('api/notes', example('note.waiting'))]),
+  logs('log-words-on-disk', [post('api/mine/delete_words', example('mine.deleted_words_later'))]),
+  logs('log-next-day', [at('api/log', example('log.lots'))]),
+  // The first entry of every log is the secret of its first day.
+  logs('log-secret-only', [at('api/log/check', example('log_check.holds')), at('api/log', changed('log.lots', (l) => ({ total: 1, look_days: [], entries: (l['entries'] as object[]).slice(-1) })))]),
+  logs('log-record-offline', [at('api/since/', example('line.refused_offline'))], { before: [KEY_C, 40000, 5] }),
   logs('log-note-refused', [post('api/notes', example('since.refused_tick_ahead'))]),
   logs('log-empty', [at('api/log', example('log.empty'))]),
   logs('log-offline', [at('api/log', example('log.refused_offline'))]),
@@ -111,6 +139,9 @@ const cases: Case[] = [
   { name: 'line-pages', sheet: 'line', world: C.key, tick: C.tick, id: C.id, routes: [history('line_continued', { page: 5 })] },
   { name: 'line-pages-offline', sheet: 'line', world: C.key, tick: C.tick, id: C.id, routes: [history('line_continued', { page: 5, after: 10 })] },
   { name: 'line-long', sheet: 'line', world: C.key, tick: 100, id: C.id, routes: [long('line_continued', 24)] },
+  { name: 'line-genes-unknown', sheet: 'line', world: KEY_C, tick: 47192, id: 112867, routes: [at('api/line/', changed('line.dormant_step', (l) => ({
+    steps: (l['steps'] as object[]).map((s) => ({ ...s, genome_hash: null, birth_genes: 'unknown' })),
+  }))), at('api/portrait/', example('portrait.awake'))] },
   { name: 'line-dormant', sheet: 'line', world: KEY_C, tick: 47192, id: 112867, routes: [at('api/line/', example('line.dormant_step')), at('api/portrait/0/40960', example('portrait.dormant')), at('api/portrait/', example('portrait.awake'))] },
   { name: 'line-no-body', sheet: 'line', world: C.key, tick: C.tick, id: C.id, routes: [until(at('api/portrait/', example('portrait.refused_no_copy'))), history('line_continued')] },
   { name: 'line-vent', sheet: 'line', world: Z.key, tick: 9000, id: 5300, routes: [at('api/line/', example('line.vent_cell')), at('api/portrait/', example('portrait.single_cell'))] },
