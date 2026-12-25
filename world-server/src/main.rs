@@ -3,11 +3,12 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocketUpgrade},
-        Path, Query, State,
+        Path, Query, Request, State,
     },
     http::{HeaderMap, StatusCode, Uri},
+    middleware::{from_fn_with_state, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
     Json, Router,
 };
 use clap::Parser;
@@ -22,7 +23,7 @@ use sim_life::LifeMetrics;
 use sim_patho::packet_probe_totals;
 use sim_world::{PhysicalProbeKind, World, CANONICAL_SEED};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs,
     net::SocketAddr,
     path::PathBuf,
@@ -30,13 +31,17 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex, RwLock,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
+use tokio::sync::Semaphore;
 use world_server::{
+    access::{self, Access},
     checkpoints,
     globe::Globe,
-    history::{pack, unpack, History, Trace},
+    history::{pack, unpack, Change, History, Trace},
     jobs::{self, Gate, Stop},
+    record::{self, Bodies, LineAsk, Origin, Recorder, Records, Rows},
+    refusal::{Refusal, Why},
     static_files::StaticDir,
     views::{self, Slot, View},
 };
@@ -62,6 +67,14 @@ const CLOSE_TIME: Duration = Duration::from_secs(5);
 const END_TIME: Duration = Duration::from_secs(3);
 /// A round lasts at least this many times its commits, so a slow disk costs at most about 5%.
 const COMMIT_SPACING: u32 = 20;
+/// Requests that change something and are open at the same time, of the owner and of all others.
+const OPEN_CHANGES: usize = 4;
+/// Longest time for the body of such a request to arrive, and its size for all but the owner.
+const BODY_TIME: Duration = Duration::from_secs(10);
+const BODY_MAX: usize = 16 * 1024;
+const OWNER_BODY_MAX: usize = 2 * 1024 * 1024;
+/// Time between two prepared worlds opened by anybody but the owner.
+const ACTIVATE_SPACING: Duration = Duration::from_secs(60);
 
 #[derive(Parser, Clone)]
 struct Args {
@@ -69,7 +82,9 @@ struct Args {
     db: PathBuf,
     #[arg(long, default_value = "artifacts/qa_checkpoints")]
     checkpoints: PathBuf,
-    #[arg(long, default_value = "0.0.0.0:8080")]
+    /// Address to listen on. Other computers reach the server only when this is not a loopback
+    /// address; then set GENESIS_OWNER_KEY, or nobody can change its worlds.
+    #[arg(long, default_value = "127.0.0.1:8080")]
     bind: SocketAddr,
     #[arg(long, default_value_t = 512)]
     ticks_per_second: u64,
@@ -90,6 +105,10 @@ struct Args {
     /// Folder with the built browser client (`index.html` and assets), served on the same port.
     #[arg(long)]
     static_dir: Option<PathBuf>,
+    /// Keep only the first full copy, the newest 32 and every 65,536th tick. Births, deaths and bodies
+    /// all stay. Without this every full copy is kept.
+    #[arg(long)]
+    thin_copies: bool,
     /// Experimental runtime scale tier: `standard` (frozen Gate 1/3 limits) or `high` (64 GB workstations).
     #[arg(long, default_value = "standard")]
     scale_tier: String,
@@ -126,6 +145,12 @@ struct App {
     downloads: Gate,
     ring: Mutex<BTreeMap<u32, VecDeque<Trace>>>,
     last_probe: Mutex<Instant>,
+    access: Access,
+    owner_changes: Semaphore,
+    open_changes: Semaphore,
+    /// When a visitor last opened a prepared world.
+    opened: Mutex<Option<Instant>>,
+    records: Arc<Records>,
 }
 
 /// A checkpoint held under `QA_WORLD`. It never advances after activation and has no history.
@@ -133,11 +158,35 @@ struct QaWorld {
     name: String,
     /// Digest of the state as loaded and advanced, before the view re-sorts its organisms.
     state_blake3: String,
+    origin: Origin,
     view: Arc<View>,
 }
 
 type HttpError = (StatusCode, String);
 type HttpResult = Result<Json<Value>, HttpError>;
+/// A refusal of an address that had plain-text ones before it got new ones.
+enum Fault {
+    Plain(HttpError),
+    Told(Refusal),
+}
+impl From<HttpError> for Fault {
+    fn from(e: HttpError) -> Self {
+        Self::Plain(e)
+    }
+}
+impl From<Refusal> for Fault {
+    fn from(r: Refusal) -> Self {
+        Self::Told(r)
+    }
+}
+impl IntoResponse for Fault {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Plain(e) => e.into_response(),
+            Self::Told(r) => r.into_response(),
+        }
+    }
+}
 fn bad(e: impl std::fmt::Display) -> HttpError {
     (StatusCode::BAD_REQUEST, e.to_string())
 }
@@ -183,6 +232,50 @@ impl App {
             .map_err(bad)?
             .map_err(bad)
     }
+}
+
+/// Stands before every address that changes something: from the own page only, from the owner only
+/// where `owner` says so, and not too many at once.
+async fn guard(s: Arc<App>, owner: bool, request: Request, next: Next) -> Response {
+    let may = access::own_page(request.headers()).and_then(|()| match owner {
+        true => s.access.owner(request.headers()),
+        false => Ok(()),
+    });
+    if let Err(refusal) = may {
+        return refusal.into_response();
+    }
+    // The body comes first, so that a slow sender does not hold a place.
+    let (head, body) = request.into_parts();
+    let (places, most) = match owner {
+        true => (&s.owner_changes, OWNER_BODY_MAX),
+        false => (&s.open_changes, BODY_MAX),
+    };
+    let body = match tokio::time::timeout(BODY_TIME, axum::body::to_bytes(body, most)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return Refusal::new(Why::too_large).with("bytes", most).into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    let Ok(_place) = places.try_acquire() else {
+        return try_again(Duration::from_secs(1)).into_response();
+    };
+    next.run(Request::from_parts(head, body.into())).await
+}
+
+async fn guard_owner(State(s): State<Arc<App>>, request: Request, next: Next) -> Response {
+    guard(s, true, request, next).await
+}
+
+async fn guard_open(State(s): State<Arc<App>>, request: Request, next: Next) -> Response {
+    guard(s, false, request, next).await
+}
+
+fn try_again(after: Duration) -> Refusal {
+    let seconds = after.as_millis().div_ceil(1000).max(1) as u64;
+    Refusal::new(Why::try_again).with("seconds", seconds)
+}
+
+async fn unknown_address() -> Refusal {
+    Why::unknown_address.into()
 }
 
 async fn health(State(s): State<Arc<App>>) -> HttpResult {
@@ -247,22 +340,48 @@ struct QaArgs {
 /// Replaces the QA world by a freshly loaded checkpoint, advanced by `step_ticks`. The same name
 /// and step count always give the same state, whatever was active before. The slot is written before
 /// the turn passes on, so the last activation that was accepted is the one that stays.
+/// Anybody may open one, once a minute for the whole server; only the owner may advance it.
 async fn activate_qa(
     State(s): State<Arc<App>>,
     Path(name): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
-) -> HttpResult {
+) -> Result<Json<Value>, Response> {
+    let owner = s.access.owner(&headers);
+    if owner.is_ok() {
+        return activate(s, name, body, true).await.map_err(IntoResponse::into_response);
+    }
+    // Its place in time is given back when nothing was opened.
+    let before = {
+        let mut opened = s.opened.lock().map_err(|e| bad(e).into_response())?;
+        let since = opened.map_or(ACTIVATE_SPACING, |t| t.elapsed());
+        if since < ACTIVATE_SPACING {
+            return Err(try_again(ACTIVATE_SPACING - since).into_response());
+        }
+        opened.replace(Instant::now())
+    };
+    let result = activate(s.clone(), name, body, false).await;
+    if result.is_err() {
+        *s.opened.lock().map_err(|e| bad(e).into_response())? = before;
+    }
+    result.map_err(IntoResponse::into_response)
+}
+
+async fn activate(s: Arc<App>, name: String, body: Bytes, owner: bool) -> Result<Json<Value>, Fault> {
     let args: QaArgs = if body.is_empty() {
         QaArgs::default()
     } else {
         serde_json::from_slice(&body).map_err(bad)?
     };
+    if args.step_ticks.is_some() && !owner {
+        return Err(Refusal::new(Why::owner_only).into());
+    }
     let step_ticks = args.step_ticks.unwrap_or(0);
     if args.paused == Some(false) {
-        return Err(bad("the QA world is always paused; use step_ticks to advance it"));
+        return Err(bad("the QA world is always paused; use step_ticks to advance it").into());
     }
     if step_ticks > QA_STEP_MAX {
-        return Err(bad(format!("step_ticks must be at most {QA_STEP_MAX}")));
+        return Err(bad(format!("step_ticks must be at most {QA_STEP_MAX}")).into());
     }
     let entry = checkpoints::list(&s.dir)
         .map_err(bad)?
@@ -296,6 +415,7 @@ async fn activate_qa(
         });
         *slot = Some(Arc::new(QaWorld {
             name: entry.name,
+            origin: Origin::new(w.seed, &state_blake3, w.tick, SystemTime::now()),
             state_blake3,
             view: Arc::new(View::new(w, epoch)),
         }));
@@ -309,7 +429,7 @@ async fn activate_qa(
                 "another QA activation is running".to_string(),
             )
         })?
-        .map_err(|e| bad(format!("{e:#}")))
+        .map_err(|e| bad(format!("{e:#}")).into())
         .map(Json)
 }
 
@@ -480,14 +600,24 @@ async fn phylogeny(
 async fn organism_detail(
     State(s): State<Arc<App>>,
     Path((id, org_id)): Path<(u32, u64)>,
-) -> HttpResult {
+) -> Result<Json<Value>, Fault> {
     let w = s.view(id)?;
-    let org = w
-        .life
-        .organisms
-        .iter()
-        .find(|o| o.id == org_id)
-        .ok_or((StatusCode::NOT_FOUND, "unknown organism".into()))?;
+    let Some(org) = w.life.organisms.iter().find(|o| o.id == org_id) else {
+        let (records, now) = (s.records.clone(), w.clone());
+        let state = tokio::task::spawn_blocking(move || match id {
+            QA_WORLD if now.life.spores.iter().any(|s| s.id == org_id) => "dormant",
+            QA_WORLD => "unknown",
+            _ => records.not_awake(id, org_id, &now).unwrap_or("unknown"),
+        });
+        return Err(Refusal::new(Why::not_awake)
+            .with("id", org_id)
+            .with("state", state.await.map_err(bad)?)
+            .into());
+    };
+    let world_key = match id {
+        QA_WORLD => Some(s.qa()?.origin.key.clone()),
+        _ => s.records.origin(id).map(|o| o.key.clone()),
+    };
     let patho_state = w.patho.hosts.get(&org.id);
     Ok(Json(json!({
         "world": id,
@@ -509,8 +639,100 @@ async fn organism_detail(
         "phenotype": org.phenotype(),
         "tissue_simplex": org.expr.tissue_simplex,
         "brain_mse": org.brain.mse(),
-        "patho": patho_state
+        "patho": patho_state,
+        "world_key": world_key,
+        "birth_tick": org.birth_tick,
+        "genome_hash": format!("{:016x}", org.genome_hash()),
+        "own_speed_mm_s": org.active_speed_ms * 1000.0,
+        "drift_speed_mm_s": org.drift_speed_ms * 1000.0,
+        "holds_bed": org.sessile_anchored
     })))
+}
+
+type Words = HashMap<String, String>;
+
+/// A whole number from the path or the query of a new address.
+fn number(name: &str, text: &str, from: u64, to: u64) -> Result<u64, Refusal> {
+    let n = text.parse().ok().filter(|n| (from..=to).contains(n));
+    n.ok_or_else(|| {
+        Refusal::parameter(
+            name,
+            match to {
+                record::ID_MAX => format!("it is a whole number from {from} on"),
+                _ => format!("it is a whole number from {from} to {to}"),
+            },
+        )
+    })
+}
+
+/// Answers from the family record about the committed state that everybody sees now.
+async fn recorded(
+    s: Arc<App>,
+    world: &str,
+    query: &Words,
+    f: impl FnOnce(&Records, u32, &Origin, &View) -> record::Reply + Send + 'static,
+) -> Result<Json<Value>, Refusal> {
+    let id = number("world", world, 0, u32::MAX.into())? as u32;
+    let key = query.get("world_key").map(String::as_str);
+    if id == QA_WORLD {
+        let qa = s.qa().map_err(|_| Why::unknown_world)?;
+        qa.origin.same_world(key)?;
+        return Err(Why::not_recorded.into());
+    }
+    let view = s.view(id).map_err(|_| Why::unknown_world)?;
+    let origin = s.records.origin(id).ok_or(Why::record_offline)?;
+    origin.same_world(key)?;
+    let answer = tokio::task::spawn_blocking(move || f(&s.records, id, &origin, &view)).await;
+    match answer.map_err(anyhow::Error::from).flatten() {
+        Ok(answer) => answer.map(Json),
+        Err(e) => {
+            eprintln!("[world-server] the family record gave no answer: {e:#}");
+            Err(Why::record_offline.into())
+        }
+    }
+}
+
+async fn line(
+    State(s): State<Arc<App>>,
+    Path((world, id)): Path<(String, String)>,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let word = |name: &str, default: u64, from: u64, to: u64| {
+        q.get(name).map_or(Ok(default), |text| number(name, text, from, to))
+    };
+    let ask = LineAsk {
+        id: number("id", &id, 1, record::ID_MAX)?,
+        second: match q.get("follow").map(String::as_str) {
+            None | Some("first") => false,
+            Some("second") => true,
+            Some(_) => return Err(Refusal::parameter("follow", "it is first or second")),
+        },
+        from_step: word("from_step", 0, 0, record::ID_MAX)?,
+        limit: word("limit", 128, 1, 512)?,
+    };
+    recorded(s, &world, &q, move |r, world, origin, now| r.line(world, origin, now.tick, &ask)).await
+}
+
+async fn fate(
+    State(s): State<Arc<App>>,
+    Path((world, id)): Path<(String, String)>,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let id = number("id", &id, 1, record::ID_MAX)?;
+    recorded(s, &world, &q, move |r, world, origin, now| r.fate(world, origin, id, now)).await
+}
+
+async fn portrait(
+    State(s): State<Arc<App>>,
+    Path((world, tick, id)): Path<(String, String, String)>,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let at = number("tick", &tick, 0, record::ID_MAX)?;
+    let id = number("id", &id, 1, record::ID_MAX)?;
+    recorded(s, &world, &q, move |r, world, origin, now| {
+        r.portrait(world, origin, now.tick, at, id)
+    })
+    .await
 }
 
 /// The fields of `body` and the world they belong to, in one object.
@@ -735,6 +957,12 @@ async fn at_tick<T: Send + 'static>(
     // An impossible tick is refused here, not after the replays ahead of it.
     s.query(move |h| {
         ensure!(tick <= h.head(id)?, "tick is beyond committed history");
+        // Only where copies were thinned out can there be more ticks between two of them.
+        let copy = h.copy_before(id, tick)?;
+        ensure!(
+            tick - copy <= SNAPSHOT_TICKS,
+            "the copy before tick {tick} is that of tick {copy}, which is too far away"
+        );
         Ok(())
     })
     .await?;
@@ -1234,25 +1462,42 @@ struct Live {
 }
 
 /// Advances a world by `n` ticks. A panic inside a tick is reported like any other tick failure.
-fn step_batch(id: u32, w: &mut World, n: u64, panic_at: Option<u64>) -> Option<Vec<Trace>> {
+fn step_batch(
+    id: u32,
+    w: &mut World,
+    n: u64,
+    panic_at: Option<u64>,
+) -> Option<(Vec<Trace>, Rows)> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut batch = Vec::with_capacity(n as usize);
+        let mut rows = Rows::after(w);
         for _ in 0..n {
             if id == 1 && panic_at == Some(w.tick + 1) {
                 panic!("requested quarantine fixture")
             }
             w.step().ok()?;
             batch.push(Trace::observe(w));
+            rows.observe(w);
         }
-        Some(batch)
+        Some((batch, rows))
     }))
     .ok()
     .flatten()
 }
 
-fn admin(command: AdminCommand, s: &App, db: &mut History, worlds: &mut Vec<Live>, stop: &Stop) {
-    let mut add = |made: Result<(u32, World)>| -> Result<u32, String> {
+fn admin(
+    command: AdminCommand,
+    s: &App,
+    db: &mut History,
+    recorder: &Recorder,
+    worlds: &mut Vec<Live>,
+    stop: &Stop,
+) {
+    let mut add = |db: &History, made: Result<(u32, World)>| -> Result<u32, String> {
         let (id, mut world) = made.map_err(|e| e.to_string())?;
+        recorder
+            .take_up(id, world.seed, Rows::after(&world), db, SystemTime::now())
+            .map_err(|e| e.to_string())?;
         let slot = Arc::new(Slot::new(&mut world));
         s.worlds
             .write()
@@ -1268,10 +1513,12 @@ fn admin(command: AdminCommand, s: &App, db: &mut History, worlds: &mut Vec<Live
     };
     match command {
         AdminCommand::Fork { args, reply } => {
-            let _ = reply.send(add(create_fork(db, args, stop)));
+            let made = create_fork(db, args, stop);
+            let _ = reply.send(add(db, made));
         }
         AdminCommand::CreateWorld { args, reply } => {
-            let _ = reply.send(add(create_world_cmd(db, args)));
+            let made = create_world_cmd(db, args);
+            let _ = reply.send(add(db, made));
         }
         AdminCommand::Probe { args, reply } => {
             let result = (|| -> Result<Value> {
@@ -1279,10 +1526,18 @@ fn admin(command: AdminCommand, s: &App, db: &mut History, worlds: &mut Vec<Live
                     .iter_mut()
                     .find(|l| l.id == args.world)
                     .ok_or_else(|| anyhow!("unknown world"))?;
-                live.world
-                    .apply_physical_probe(args.cell, args.kind, args.magnitude)
-                    .map_err(anyhow::Error::msg)?;
-                live.world.audit().map_err(anyhow::Error::msg)?;
+                let change = Change {
+                    tick: live.world.tick,
+                    kind: args.kind,
+                    cell: args.cell,
+                    magnitude: args.magnitude,
+                };
+                if let Err(e) = db.change(live.id, &mut live.world, change) {
+                    if live.world.faulted {
+                        live.world = db.restore(live.id, live.world.tick)?;
+                    }
+                    return Err(e);
+                }
                 live.slot.publish(&mut live.world);
                 Ok(json!({
                     "world": args.world,
@@ -1317,6 +1572,7 @@ fn pump(
     mut worlds: Vec<Live>,
     requests: mpsc::Receiver<AdminCommand>,
     mut db: History,
+    recorder: &Recorder,
 ) -> Result<()> {
     let mut last_mem = Instant::now();
     let mut deadline = Instant::now();
@@ -1330,7 +1586,7 @@ fn pump(
             break;
         }
         while let Ok(command) = requests.try_recv() {
-            admin(command, &s, &mut db, &mut worlds, &Stop::on(&halt));
+            admin(command, &s, &mut db, recorder, &mut worlds, &Stop::on(&halt));
         }
         let mut advanced = 0;
         let round = Instant::now();
@@ -1346,7 +1602,7 @@ fn pump(
             if n == 0 {
                 continue;
             }
-            let Some(traces) = step_batch(id, w, n, a.panic_custom_at) else {
+            let Some((traces, rows)) = step_batch(id, w, n, a.panic_custom_at) else {
                 ensure!(id > 0, "canonical tick failure at {}", w.tick);
                 db.quarantine(id, "custom tick failure")?;
                 *w = db.restore(id, db.head(id)?)?;
@@ -1359,6 +1615,10 @@ fn pump(
             db.commit(id, w, &traces, checkpoint)?;
             if !checkpoint {
                 commits += start.elapsed();
+            }
+            recorder.rows(id, rows);
+            if checkpoint {
+                recorder.bodies(id, Bodies::of(w));
             }
             {
                 let mut rings = s.ring.lock().map_err(|_| anyhow!("ring mutex"))?;
@@ -1405,6 +1665,55 @@ fn pump(
     }
     db.flush()?;
     Ok(())
+}
+
+/// Keeps a second server away from the same database: two would write two futures into it. The
+/// system gives the lock back when this process ends, however it ends. The file itself stays.
+fn lock_database(db: &std::path::Path) -> Result<()> {
+    let real = db.canonicalize().unwrap_or_else(|_| db.into());
+    let mut name = real.file_name().context("--db names no file")?.to_os_string();
+    name.push(".server.lock");
+    let path = real.with_file_name(name);
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| path.display().to_string())?;
+    match file.try_lock() {
+        Ok(()) => {
+            std::mem::forget(file);
+            Ok(())
+        }
+        Err(fs::TryLockError::WouldBlock) => Err(anyhow!(
+            "{} is in use by another world-server. Stop that one first, or give this one another --db",
+            db.display()
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(e).with_context(|| path.display().to_string()),
+    }
+}
+
+/// When a database was made. Its own times are all there is to tell it for one from before the
+/// record.
+fn made(db: &std::path::Path) -> SystemTime {
+    let times = fs::metadata(db).and_then(|m| m.created().or_else(|_| m.modified()));
+    times.unwrap_or_else(|_| SystemTime::now())
+}
+
+/// Ends on Ctrl-C and on the signal by which service managers and containers stop a process.
+async fn told_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => (),
+                _ = term.recv() => ()
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// World 0 of a new database.
@@ -1488,6 +1797,7 @@ async fn run() -> Result<()> {
             fs::create_dir_all(p)?;
         }
     }
+    lock_database(&a.db)?;
     // Loaded before the database exists, so that a bad checkpoint does not leave an empty file.
     let first = if a.db.exists() {
         None
@@ -1495,7 +1805,8 @@ async fn run() -> Result<()> {
         Some(first_world(&a)?)
     };
     let mut db = History::open(&a.db)?;
-    if db.ids()?.is_empty() {
+    let fresh = db.ids()?.is_empty();
+    if fresh {
         let w = first.map_or_else(|| first_world(&a), Ok)?;
         db.create(0, "canonical", &w)?;
     } else if a.bootstrap.is_some() {
@@ -1527,12 +1838,18 @@ async fn run() -> Result<()> {
         };
         db.create(id, name, &w)?;
     }
+    let halt = Arc::new(AtomicBool::new(false));
+    let made = if fresh { SystemTime::now() } else { made(&a.db) };
+    let (recorder, records) = Recorder::start(&a.db, &db, fresh, a.thin_copies, &halt);
     let mut worlds = vec![];
     let mut slots = BTreeMap::new();
     let mut rings = BTreeMap::new();
     for (id, _, _, error) in db.ids()? {
         let head = db.resume(id)?;
-        let mut world = db.restore(id, head)?;
+        let mut rows = None;
+        let mut world = db.restore_seen(id, head, &Stop::default(), &mut |w| Rows::see(&mut rows, w))?;
+        let rows = rows.unwrap_or_else(|| Rows::after(&world));
+        recorder.take_up(id, world.seed, rows, &db, made)?;
         let slot = Arc::new(Slot::new(&mut world));
         slots.insert(id, slot.clone());
         rings.insert(id, VecDeque::with_capacity(4096));
@@ -1544,11 +1861,13 @@ async fn run() -> Result<()> {
         });
     }
 
+    recorder.mend();
+
     // Pre-warm worker pool, priority-flood scratch memory, and compressor arenas before HTTP ready.
     prewarm_runtime(&original);
 
     let (requests, incoming) = mpsc::sync_channel(8);
-    let halt = Arc::new(AtomicBool::new(false));
+    let owner_key = std::env::var(access::OWNER_ENV).ok();
     let state = Arc::new(App {
         requests,
         rate: a.ticks_per_second,
@@ -1563,13 +1882,25 @@ async fn run() -> Result<()> {
         downloads: Gate::new(&halt),
         ring: Mutex::new(rings),
         last_probe: Mutex::new(Instant::now() - Duration::from_secs(1)),
+        access: Access::new(owner_key.as_deref(), a.bind.ip()),
+        owner_changes: Semaphore::new(OPEN_CHANGES),
+        open_changes: Semaphore::new(OPEN_CHANGES),
+        opened: Mutex::new(None),
+        records,
     });
     let (ended, rx) = tokio::sync::oneshot::channel();
+    let for_the_owner = Router::new()
+        .route("/api/forks", post(fork))
+        .route("/api/worlds", post(create_custom_world))
+        .route("/api/probe", post(field_probe))
+        .route_layer(from_fn_with_state(state.clone(), guard_owner));
+    let for_everybody = Router::new()
+        .route("/api/qa/activate/{name}", post(activate_qa))
+        .route_layer(from_fn_with_state(state.clone(), guard_open));
     let mut app = Router::new()
         .route("/api/health", get(health))
         .route("/api/qa/checkpoints", get(catalog))
         .route("/api/qa/checkpoints/{name}", get(checkpoint))
-        .route("/api/qa/activate/{name}", post(activate_qa))
         .route("/api/history/{world}/{tick}", get(inspect))
         .route("/api/globe/{world}/{tick}", get(globe))
         .route("/api/site/{world}/{tick}/{cell}", get(site))
@@ -1580,15 +1911,18 @@ async fn run() -> Result<()> {
         .route("/api/cells/{world}", get(cell_counts))
         .route("/api/slowmo/{world}/{tick}", get(point))
         .route("/api/timeline/{world}/{tick}", get(time_lapse))
-        .route("/api/forks", post(fork))
-        .route("/api/worlds", post(create_custom_world))
-        .route("/api/probe", post(field_probe))
+        .route("/api/line/{world}/{id}", get(line))
+        .route("/api/fate/{world}/{id}", get(fate))
+        .route("/api/portrait/{world}/{tick}/{id}", get(portrait))
         .route("/api/microscopy/confocal", post(microscopy_confocal))
         .route("/api/lab/ancestry", get(ancestry))
         .route("/api/lab/imagination", post(lab_imagination))
         .route("/api/lab/causal", get(lab_causal))
         .route("/ws/replay", get(replay))
         .route("/ws", get(ws))
+        .route("/api/{*rest}", any(unknown_address))
+        .merge(for_the_owner)
+        .merge(for_everybody)
         .with_state(state.clone());
     if let Some(web) = web {
         app = app.fallback_service(get(static_file).with_state(Arc::new(web)));
@@ -1597,17 +1931,18 @@ async fn run() -> Result<()> {
     println!("Listening on {}", listener.local_addr()?);
     let stop = halt.clone();
     let worker = std::thread::spawn(move || {
-        let result = pump(a, state, stop, worlds, incoming, db);
+        let result = pump(a, state, stop, worlds, incoming, db, &recorder);
         if let Err(e) = &result {
             eprintln!("[world-server] simulation stopped: {e:#}");
         }
+        recorder.finish(CLOSE_TIME);
         let _ = ended.send(());
         result
     });
     let (closing, closed) = tokio::sync::oneshot::channel();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => (),
+            _ = told_to_stop() => (),
             _ = rx => ()
         }
         halt.store(true, Ordering::Release);

@@ -16367,6 +16367,11 @@ pub struct DormantSpore {
 }
 
 impl DormantSpore {
+    /// The same hash as `Organism::genome_hash`.
+    pub fn genome_hash(&self) -> u64 {
+        genome_blake3_hash64(&self.genome)
+    }
+
     #[inline]
     pub fn senescence_s(&self) -> u128 {
         u128::from(self.senescence_load_ppm) * u128::from(SENESCENCE_ATP_NORM_UJ)
