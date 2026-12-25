@@ -55,7 +55,7 @@ const cases: Case[] = [
   look('watch-old-server', { routes: [at('api/organisms/', example('organisms.place'))] }),
   look('watch-log-stops', { routes: [post('api/watches', example('watch.refused_log_offline')), at('api/organisms/', example('organisms.place')), ...peopleLog] }),
   look('watch-answer-lost', { routes: [post('api/watch/', example('watch.refused_log_offline')), ...peopleLog] }),
-  look('watch-limit', { routes: [post('api/watches', example('watch.refused_limit_watches')), ...peopleLog] }),
+  look('watch-limit', { routes: [post('api/watches', example('watch.refused_limit_watches')), at('api/organisms/', example('organisms.place')), ...peopleLog] }),
   look('watch-nobody', { routes: [post('api/watches', example('watch.refused_nobody_awake')), ...peopleLog] }),
   look('watch-gone', { arrives: ['gone', 'arrived'] }),
   look('watch-interrupted', { arrives: ['interrupted', 'arrived'] }),

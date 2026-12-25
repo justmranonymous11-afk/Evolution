@@ -11,7 +11,8 @@ export type Opened = Answer<'POST /api/watches'>
 export const OFFER = 'The server picks one living body at random. You watch it for {ticks} ticks{about}, and say what you saw. You do not see any measurements until you have answered.'
 export const WHY = 'An instrument finds what it was told to look for. You may see something nobody thought of measuring.'
 export const PAUSED = 'The world is paused, so there is nothing to watch.'
-export const LOG_AWAY = 'The log does not answer. You can watch, but it will not be counted.'
+export const UNCOUNTED = 'You can watch, but it will not be counted.'
+export const LOG_AWAY = `The log does not answer. ${UNCOUNTED}`
 export const ASKED = 'Did it move by itself?'
 export const ELSE = 'Did you see anything else worth writing down?'
 

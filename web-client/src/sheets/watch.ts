@@ -16,14 +16,14 @@ import { wordField } from './person'
 import { waiting, whyNot } from './states'
 import {
   aboutSeconds, type Answered, ASKED, beginTick, CHOICES, COUNT, diedWords, DISAGREE, drawWords, ELSE, fromAbove, fromTheSide, heightWords,
-  leftOut, LIMIT, limitOf, LOG_AWAY, MEASURED, type Measured, OFFER, type Opened, passed, pathWords, PAUSED, WHY,
+  leftOut, LIMIT, limitOf, LOG_AWAY, MEASURED, type Measured, OFFER, type Opened, passed, pathWords, PAUSED, UNCOUNTED, WHY,
 } from './watch_model'
 import { mm, n, sentence } from './words'
 
 const NO_PICTURE = 'This browser cannot draw the planet, so there is nothing to watch here.'
 const NOT_COUNTED = 'This watch was not counted.'
 const WILL_NOT_COUNT = 'This watch will not be counted.'
-const BY_PROGRAM = 'A program runs this page. You can watch, but it will not be counted.'
+const BY_PROGRAM = `A program runs this page. ${UNCOUNTED}`
 const ANOTHER_WORLD = 'The world ended while you were watching. The watch was not finished.'
 const LEFT = 'You left the page during the watch.'
 /** How often to ask whether the body is still awake, and for how long to wait for it on the way. */
@@ -73,6 +73,8 @@ class WatchView {
   private world: WorldRef | null = null
   /** Null while it is not known whether the log answers. */
   private open: boolean | null = null
+  /** What the server said when this browser had its share of the day. Then one can watch without the log. */
+  private full: string | null = null
   private looking: Promise<void> = Promise.resolve()
   /** A place that nobody has looked at, with somebody in it. */
   private unseen: number | null = null
@@ -189,7 +191,7 @@ class WatchView {
     const off = !host.picture.drawn ? NO_PICTURE : this.paused() ? PAUSED : null
     const about = aboutSeconds(WATCH_TICKS, host.speed.value)
     // Nothing is written anew, and no button is replaced under a finger, while nothing has changed.
-    const now = JSON.stringify([off, about, this.open, this.unseen, world.id])
+    const now = JSON.stringify([off, about, this.open, this.full, this.unseen, world.id])
     if (this.wrote === now && this.page.childElementCount > 0) return
     this.wrote = now
     const held = this.page.contains(document.activeElement) || !this.root.closest('[data-sheet]')?.contains(document.activeElement)
@@ -202,6 +204,7 @@ class WatchView {
     else {
       if (!host.mayStore) parts.push(make('p', { class: 'state' }, BY_PROGRAM))
       else if (this.open === false) parts.push(make('p', { class: 'state', role: 'status' }, LOG_AWAY))
+      else if (this.full !== null) parts.push(make('p', { class: 'state said', role: 'status' }, `${this.full} ${UNCOUNTED}`))
       const pick = this.button('Pick one for me', () => void this.pick(this.cell), 'act main')
       const bar = make('div', { class: 'bar' }, pick)
       if (this.unseen !== null && this.cell === null) {
@@ -232,7 +235,7 @@ class WatchView {
     this.show ??= host.picture.hideReadings()
     this.set('going', this.focused('The server picks a body.'))
     await this.looking
-    const counted = host.mayStore && this.open !== false && world.key !== null
+    const counted = host.mayStore && this.open !== false && this.full === null && world.key !== null
     let found: Watched | null = null
     let why: string | null = null
     if (counted) {
@@ -244,6 +247,7 @@ class WatchView {
         this.open = got.state === 'refused' && got.refusal.code !== 'offline'
         why = whyNot(got, LOG_AWAY)
         if (got.state === 'refused' && got.refusal.text_key === 'log_offline') why = LOG_AWAY
+        if (got.state === 'refused' && got.refusal.text_key === 'limit_watches') this.full = got.refusal.text
       }
     } else found = await this.draw(world)
     this.busy = false
@@ -304,7 +308,8 @@ class WatchView {
     this.wrote = ''
     this.phase = 'offer'
     this.offer()
-    this.page.querySelector('.bar')?.before(make('p', { class: 'state said', role: 'status' }, why))
+    // The offer says by itself that the log does not answer, or takes no more today.
+    if (why !== LOG_AWAY && why !== this.full) this.page.querySelector('.bar')?.before(make('p', { class: 'state said', role: 'status' }, why))
     this.page.querySelector('button')?.focus({ preventScroll: true })
   }
 

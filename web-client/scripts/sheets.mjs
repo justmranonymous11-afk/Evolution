@@ -542,6 +542,7 @@ const parts = {
     await page.keyboard.press('Enter')
     await waitFor('.sheet-body', 'You can watch, but it will not be counted.')
     check('the reason comes back to the offer with the focus on the button', (await focus()) === 'Pick one for me', await focus())
+    check('it is said once', (await text('.sheet-body')).split('will not be counted').length === 2)
     await shot('watch_log_stops')
 
     await begin('watch-answer-lost')
@@ -562,6 +563,13 @@ const parts = {
       check(name, said.includes(words), said)
       await shot(name.replaceAll('-', '_'))
     }
+    // The share of the day is used up: the next watch is one without the log, not the same refusal again.
+    await begin('watch-limit')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch .said')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'This watch will not be counted.')
+    check('after the limit one can still watch', (await sent('api/watches')).length === 1, `${(await sent('api/watches')).length} request`)
     await begin('watch-gone')
     await page.keyboard.press('Enter')
     await waitFor('.sheet-body', 'It was no longer awake when you got there.')
