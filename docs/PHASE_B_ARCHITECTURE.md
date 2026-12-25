@@ -34,6 +34,12 @@ Keep all existing Gate 3 endpoints 100% compatible and re-verify `server_evidenc
 - **`GET /api/organisms/{world}?cell=&offset=&limit=`** also returns position, biomass and generation; at most 1,024 rows per page. Epitopes are decimal strings because browsers round numbers above 2^53; the confocal endpoint accepts the same strings for `probe_a` and `probe_b`.
 - **`aoi_cell`** needs `channel=2&format=gns3`. The lead of a quarter frame is taken from `min(count, 512)`, the most a frame can hold; with `count=2562` the plain formula would end before the requested cell. `start` then counts from there.
 - **`GET /api/cells/{world}`** returns the number of organisms and plants in each of the 2,562 cells.
+- **Bodies on the wire.** An organism with muscle has live node positions and streams those. One with almost none (`muscle <= 0.02`, 7,427 of the 8,192 bodies of the 40,000-tick development world) has none, so the server streams its rest pose in the frame of its holdfast: turned to its heading, lowest point one root radius under its `position`. A body on the bed therefore stands on the bed; before, a part that hangs below the root was drawn inside it.
+- **Flora on the wire (macro packets are `GNS3` version 3).** A flora entry is a sway solver, not a second body. With `organism_id != 0` it belongs to that anchored organism, which is drawn from the organism list. In an evolved world every entry is of this kind; the simulation runs at most 256 at a time, of which the packet lists all, whatever cells it shows. With `organism_id == 0` it is a plant of its own and brings its node geometry (`nodes`, empty if the simulation keeps none); only the speed benchmark makes these.
+  - `sway_q[k] / 127 * sway_max_m` is the displacement from the rest pose of node `k + 1` of the organism, or of `nodes[k]`, in metres in the axes of the cell. **The streamed node positions already contain it**, so a client that draws them moves with the water without doing anything. To exaggerate the sway by a factor `a`, add `(a - 1)` times the displacement and say so on screen. An organism that has muscle as well streams its live nodes, which do not contain it.
+  - `modes` are mass-normalised mode amplitudes without their shapes; use the displacements instead. `local_flow` is the water velocity that drives the sway.
+  - Macro packets of version 2, without these fields, are still decoded. The other six channels are unchanged and still version 2. `/api/health` reports `wire_version` and `macro_wire_version`.
+- **Bandwidth.** One socket carries at most 256 kbit/s of the orbital and 2 Mbit/s of the macro channel, the limits of Gate 3. After a large frame the server skips frames until the average is back under the limit.
 
 ---
 
@@ -41,13 +47,13 @@ Keep all existing Gate 3 endpoints 100% compatible and re-verify `server_evidenc
 1. **Juvenile `webs` Index Guard**: `OrganismWire.nodes` sends `0..o.nodes` (`n_active`), while `webs` carries adult triangle indices. `sdfWorker.ts` MUST guard `ia < nodes.length && ib < nodes.length && ic < nodes.length` and `parent = n.parent < nodes.length ? n.parent : idx`.
 2. **Terrestrial vs Marine Z-Origin**: On subaerial cells (`elev_m >= sea_level_m`), place `node.pos[2] - min_foot_z` flush **on top of** live terrain `elev_m`; on submerged cells, render true 3D water-column depth (`o.position[2]` inside `[elev_m + r, sea_level_m - r]`, showcasing Slice 3's emergent lipid-floater vs mineral-sinker pelagic stratification!).
 3. **Live Benthic Sway & Abyssal Bioluminescence**:
-   - `MacroPacket.flora` receives live swaying `modal_sway` benthic kelp driven by shallow-water surge (`d(modes[0])/dt != 0` for Gate 4 Assertion #1 `flora sway cos >= 0.7`).
+   - `MacroPacket.flora` names the anchored organisms that sway (`organism_id`) with their displacements and the water that drives them (`local_flow`, for Gate 4 Assertion #1 `flora sway cos >= 0.7`). It is not a second list of bodies; see "Flora on the wire" in section 1.
    - `OrganismWire.biolum_rgb` + `v_mem_q` (wound depolarization glow!) + Forward+ hydrothermal vent blackbody/plume lights (`GeologyCellWire.flags & 8`) illuminate View 5 (zero pitch-black abyssal frames!).
 
 ---
 
 ## 3. Dual WebGPU (WGSL) + Full-Parity WebGL2 (GLSL ES 3.0) Rendering Stack
-- **Exact GNS3 v2 Binary Decoder**: Must decode all 7 channels byte-for-byte matching `protocol/golden_vectors/gns3_*.bin` (`verify.ts`). Zero mock/placeholder data anywhere.
+- **Exact GNS3 Binary Decoder (v2, macro channel v3)**: Must decode all 7 channels byte-for-byte matching `protocol/golden_vectors/gns3_*.bin` (`verify.ts`). Zero mock/placeholder data anywhere.
 - **`RGBA16F` Core-Filterable Targets**: Never rely on `rgba32float` linear filtering (unfilterable in baseline WebGPU / SwiftShader WebGL2). Run 3-cascade `64x64` FFT ocean butterflies via integer `texelFetch`/`textureLoad` and write sampled wave/HDR/bloom/OIT targets in `RGBA16F`.
 - **Single-Blend Additive OIT (WebGPU + WebGL2 Parity)**: Use identical `(ONE, ONE)` additive blending on `RT0 = vec4(C * a * w, a * w)` and `RT1 = vec4(-log(max(1.0 - a, 1e-4)), thickness, 0, 0)`, recovering exact `revealage = exp(-RT1.r)` and translucent mesoglea optical thickness `RT1.g` without requiring `OES_draw_buffers_indexed`.
 - **Floating-Origin `f64` Camera (`80 m` globe to `10^-3 m` organism)**: Subtract camera `f64` position on CPU (`posF64 - camF64`), use `depth32float` / `DEPTH_COMPONENT32F` with adaptive `near = clamp(0.02 * camDist, 0.0002, 2.0), far = 600.0` (preserves hardware Early-Z). Support `?backend=webgpu|webgl2`.

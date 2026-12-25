@@ -11,6 +11,7 @@ const load = (name: string): Uint8Array => new Uint8Array(readFileSync(new URL(n
 const golden = [
   ['gns3_orbital.bin', Channel.Orbital, 2n ** 54n + 7n],
   ['gns3_macro.bin', Channel.Macro, 200_000n],
+  ['gns3_macro_v3.bin', Channel.Macro, 200_000n],
   ['gns3_geology.bin', Channel.Geology, 200_000n],
   ['gns3_weather.bin', Channel.Weather, 200_000n],
   ['gns3_microscopy.bin', Channel.Microscopy, 210_000n],
@@ -24,7 +25,7 @@ const body = <C extends Channel>(name: string, channel: C): Extract<PacketBody, 
   return b as Extract<PacketBody, { channel: C }>
 }
 
-describe('GNS3 v2 golden vectors', () => {
+describe('GNS3 golden vectors', () => {
   it.each(golden)('%s decodes and re-encodes byte for byte', (name, channel, tick) => {
     const raw = load(name)
     const p = decodePacket(raw)
@@ -101,6 +102,19 @@ describe('field values written by protocol/examples/emit_gns3_vectors.rs', () =>
     expect(m.props[0].holder_id).toBe(42n)
   })
 
+  it('macro v2 flora does not name an organism', () => {
+    const [f] = body('gns3_macro.bin', Channel.Macro).flora
+    expect(f).toMatchObject({ organism_id: 0n, nodes: [], sway_q: [] })
+  })
+
+  it('macro v3 flora is the sway of an organism or a plant with its own nodes', () => {
+    const [sway, plant] = body('gns3_macro_v3.bin', Channel.Macro).flora
+    expect(sway).toMatchObject({ id: 7, organism_id: 42n, nodes: [], sway_q: [[90, 0, -3], [127, 0, -5]] })
+    expect(sway.sway_max_m).toBeCloseTo(0.0004, 9)
+    expect(plant).toMatchObject({ id: 8, organism_id: 0n, sway_q: [[40, 0, 0], [127, 0, -20]] })
+    expect(plant.nodes.map((n) => n.parent)).toEqual([255, 0])
+  })
+
   it('microscopy', () => {
     const m = body('gns3_microscopy.bin', Channel.Microscopy)
     expect(m.probe_a).toBe(0x1122_3344_5566_7788n)
@@ -118,7 +132,8 @@ describe('header and value checks', () => {
   it.each([
     ['magic', 0, [0x58]],
     ['GNS2 magic', 3, [0x32]],
-    ['version', 4, [3]],
+    ['version', 4, [4]],
+    ['macro version on another channel', 4, [3]],
     ['channel 0', 5, [0]],
     ['channel 8', 5, [8]],
     ['reserved bytes', 6, [1]],
@@ -166,4 +181,4 @@ it('accepts and rejects the same mutated packets as protocol/golden_vectors/veri
   }
   expect(tally.accepted).toBeGreaterThan(500)
   expect(tally.rejected).toBeGreaterThan(500)
-})
+}, 30_000)

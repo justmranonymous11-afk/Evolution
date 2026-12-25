@@ -17,12 +17,19 @@
       "header_bytes": 24,
       "channels": {
         "1": "OrbitalPacket (sea_level, star T/L, subsolar, aerosols, CH4/CO2, optional SimilarityFrame+TimeScales, quantized 2562-cell climate/biomass/albedo/cloud/flow/wind)",
-        "2": "MacroPacket (AOI articulated OrganismWire skeletons+tissues+pigments+webs, modal FloraWire K=4 eigenmodes, movable PropWire)",
+        "2": "MacroPacket (AOI articulated OrganismWire skeletons+tissues+pigments+webs, modal FloraWire K=4 eigenmodes, movable PropWire); read only, the server writes version 3",
         "3": "GeologyPacket (active impact stage/crater/shockwave/tsunami + per-cell elevation/plate/age/orogeny/river_Q/lava/ash)",
         "4": "WeatherPacket (per-cell precip, snow fraction, RH, wind_uv, cloud_tau, wave_h)",
         "5": "MicroscopyPacket (host_id, probe_a/b u64, self_tag u64, memory_slots[8], per-voxel DAPI/Cy5 + strain (id, epitope u64, load))",
         "6": "AcousticPacket (organism_id, 8-band L/R spectrum, bearing/ILD/ITD, 3D electro/magnetic vectors, active EmitterRingWire wavefronts)",
         "7": "PredictivePacket (organism_id, efference/exafference error, DA/NE modulators, ||dW||, 16 eye_hexels, aligned s_t/s_hat_t/e_t)"
+      }
+    },
+    "3": {
+      "magic": "GNS3",
+      "header": "as version 2, with version u8 = 3",
+      "channels": {
+        "2": "MacroPacket as version 2; every FloraWire then also has organism_id u64 (0 = a plant that is no organism), sway_max_m f32, n_nodes u8, n_sway u8, n_nodes x (pos f32[3], radius_m f32, parent u8, 255 = anchor), n_sway x i8[3] (node displacement = q / 127 * sway_max_m)"
       }
     }
   },

@@ -3,6 +3,8 @@
 //! - `GNS3` (v2): Structured Phase-B-ready multi-channel telemetry packets covering
 //!   orbital climate/biomes, 3D articulated organisms/flora/props, geology/cataclysms,
 //!   weather, confocal antibody-probe microscopy, 8-band acoustics, and predictive Umwelt.
+//! - `GNS3` (v3, macro channel only): flora entries name the organism they belong to and carry its
+//!   sway in metres. The other channels still write v2. The decoder reads macro packets of both.
 use crate::{SimilarityFrame, TimeScales};
 use serde::{Deserialize, Serialize};
 
@@ -97,10 +99,13 @@ impl Frame {
 // ---------- GNS3 v2 Phase-B Structured Telemetry Packets ----------
 
 pub const GNS3_VERSION: u8 = 2;
+pub const GNS3_MACRO_VERSION: u8 = 3;
 pub const MAX_CELLS: usize = 4096;
 pub const MAX_MACRO_ORGS: usize = 512;
 pub const MAX_FLORA: usize = 1024;
 pub const MAX_PROPS: usize = 512;
+/// Most nodes of one body.
+pub const MAX_BODY_NODES: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OrbitalCellWire {
@@ -154,13 +159,39 @@ pub struct OrganismWire {
     pub webs: Vec<[u8; 3]>,
 }
 
+/// Body node of a plant that is not an organism.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FloraNodeWire {
+    /// Swayed position, in the same axes as [`NodeWire::pos`].
+    pub pos: [f32; 3],
+    pub radius_m: f32,
+    /// Index into the same list; 255 if the node hangs on the anchor.
+    pub parent: u8,
+}
+
+/// One sway solver. It is either the sway of an anchored organism, which the organism list draws,
+/// or a plant of its own (`organism_id == 0`), which only exists here.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FloraWire {
+    /// Number of the sway solver, not of the organism.
     pub id: u32,
     pub cell: u16,
+    /// Anchor on the bed.
     pub pos: [f32; 3],
+    /// Amplitudes of the four lowest eigenmodes (m * sqrt(kg)); the mode shapes are not streamed.
     pub modes: [f32; 4],
+    /// Water velocity that drives the sway (m/s).
     pub local_flow: [f32; 3],
+    /// The organism that sways, or 0. Always 0 in v2 packets, which do not say.
+    pub organism_id: u64,
+    /// Nodes of a plant of its own. Empty for an organism, and if the simulation keeps no geometry.
+    pub nodes: Vec<FloraNodeWire>,
+    /// Largest component of any node displacement (m); `sway_q = 127` stands for this much.
+    pub sway_max_m: f32,
+    /// Displacement from the rest pose: entry `k` belongs to node `k + 1` of the organism (the root
+    /// does not move) or to `nodes[k]`. Streamed positions already contain it, except for an
+    /// organism with muscle, whose nodes come from the body solver.
+    pub sway_q: Vec<[i8; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -502,6 +533,23 @@ impl Packet {
                     for v in f.local_flow {
                         push_f32(&mut payload, v)?;
                     }
+                    if f.nodes.len() > MAX_BODY_NODES || f.sway_q.len() > MAX_BODY_NODES {
+                        return Err("flora node limit");
+                    }
+                    payload.extend_from_slice(&f.organism_id.to_le_bytes());
+                    push_f32(&mut payload, f.sway_max_m)?;
+                    payload.push(f.nodes.len() as u8);
+                    payload.push(f.sway_q.len() as u8);
+                    for n in &f.nodes {
+                        for v in n.pos {
+                            push_f32(&mut payload, v)?;
+                        }
+                        push_f32(&mut payload, n.radius_m)?;
+                        payload.push(n.parent);
+                    }
+                    for q in f.sway_q.iter().flatten() {
+                        payload.push(*q as u8);
+                    }
                 }
                 for p in &m.props {
                     payload.extend_from_slice(&p.id.to_le_bytes());
@@ -634,7 +682,11 @@ impl Packet {
         }
         let mut out = Vec::with_capacity(24 + payload.len());
         out.extend_from_slice(b"GNS3");
-        out.extend_from_slice(&[GNS3_VERSION, self.channel() as u8, 0, 0]);
+        let version = match self.body {
+            PacketBody::Macro(_) => GNS3_MACRO_VERSION,
+            _ => GNS3_VERSION,
+        };
+        out.extend_from_slice(&[version, self.channel() as u8, 0, 0]);
         out.extend_from_slice(&self.world.to_le_bytes());
         out.extend_from_slice(&self.tick.to_le_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -643,10 +695,15 @@ impl Packet {
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, &'static str> {
-        if b.len() < 24 || &b[..4] != b"GNS3" || b[4] != GNS3_VERSION || b[6..8] != [0, 0] {
+        if b.len() < 24 || &b[..4] != b"GNS3" || b[6..8] != [0, 0] {
             return Err("invalid gns3 header");
         }
         let channel: Channel = b[5].try_into()?;
+        let version = b[4];
+        let macro_v3 = version == GNS3_MACRO_VERSION && matches!(channel, Channel::Macro);
+        if version != GNS3_VERSION && !macro_v3 {
+            return Err("invalid gns3 header");
+        }
         let world = u32::from_le_bytes(b[8..12].try_into().unwrap());
         let tick = u64::from_le_bytes(b[12..20].try_into().unwrap());
         let payload_len = u32::from_le_bytes(b[20..24].try_into().unwrap()) as usize;
@@ -785,13 +842,34 @@ impl Packet {
                 }
                 let mut flora = Vec::with_capacity(n_flora);
                 for _ in 0..n_flora {
-                    flora.push(FloraWire {
+                    let mut f = FloraWire {
                         id: r.u32()?,
                         cell: r.u16()?,
                         pos: [r.f32()?, r.f32()?, r.f32()?],
                         modes: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
                         local_flow: [r.f32()?, r.f32()?, r.f32()?],
-                    });
+                        ..FloraWire::default()
+                    };
+                    if macro_v3 {
+                        f.organism_id = r.u64()?;
+                        f.sway_max_m = r.f32()?;
+                        let n_nodes = usize::from(r.u8()?);
+                        let n_sway = usize::from(r.u8()?);
+                        if n_nodes > MAX_BODY_NODES || n_sway > MAX_BODY_NODES {
+                            return Err("flora node limit");
+                        }
+                        for _ in 0..n_nodes {
+                            f.nodes.push(FloraNodeWire {
+                                pos: [r.f32()?, r.f32()?, r.f32()?],
+                                radius_m: r.f32()?,
+                                parent: r.u8()?,
+                            });
+                        }
+                        for _ in 0..n_sway {
+                            f.sway_q.push([r.i8()?, r.i8()?, r.i8()?]);
+                        }
+                    }
+                    flora.push(f);
                 }
                 let mut props = Vec::with_capacity(n_props);
                 for _ in 0..n_props {
@@ -1006,6 +1084,32 @@ mod tests {
     }
 
     #[test]
+    fn gns3_macro_v2_is_still_read() {
+        let v2 = include_bytes!("../golden_vectors/gns3_macro.bin");
+        let v3 = include_bytes!("../golden_vectors/gns3_macro_v3.bin");
+        assert_eq!((v2[4], v3[4]), (2, 3));
+        let old = Packet::decode(v2).unwrap();
+        let PacketBody::Macro(m) = &old.body else {
+            panic!("macro packet")
+        };
+        assert_eq!((m.organisms.len(), m.flora.len(), m.props.len()), (1, 1, 1));
+        let f = &m.flora[0];
+        assert_eq!((f.id, f.organism_id, f.sway_q.len(), f.nodes.len()), (7, 0, 0, 0));
+        assert_eq!(m.props[0].holder_id, 42);
+        for trunc in 0..v2.len() {
+            assert!(Packet::decode(&v2[..trunc]).is_err());
+        }
+
+        let new = Packet::decode(v3).unwrap();
+        assert_eq!(new.encode().unwrap(), v3);
+        // Only the macro channel has a version 3.
+        let mut orbital = include_bytes!("../golden_vectors/gns3_orbital.bin").to_vec();
+        assert!(Packet::decode(&orbital).is_ok());
+        orbital[4] = 3;
+        assert!(Packet::decode(&orbital).is_err());
+    }
+
+    #[test]
     fn gns3_all_seven_channels_roundtrip() {
         let packets = [
             Packet {
@@ -1058,13 +1162,41 @@ mod tests {
                         }],
                         webs: vec![[0, 1, 2]],
                     }],
-                    flora: vec![FloraWire {
-                        id: 7,
-                        cell: 17,
-                        pos: [0.2, -0.1, -3.0],
-                        modes: [0.05, -0.02, 0.01, 0.0],
-                        local_flow: [0.1, 0.0, 0.0],
-                    }],
+                    flora: vec![
+                        FloraWire {
+                            id: 7,
+                            cell: 17,
+                            pos: [0.2, -0.1, -3.0],
+                            modes: [0.05, -0.02, 0.01, 0.0],
+                            local_flow: [0.1, 0.0, 0.0],
+                            organism_id: 42,
+                            nodes: vec![],
+                            sway_max_m: 0.0004,
+                            sway_q: vec![[90, 0, -3], [127, 0, -5]],
+                        },
+                        FloraWire {
+                            id: 8,
+                            cell: 17,
+                            pos: [0.4, 0.1, -3.0],
+                            modes: [0.0, 0.01, 0.0, 0.0],
+                            local_flow: [0.1, 0.0, 0.0],
+                            organism_id: 0,
+                            nodes: vec![
+                                FloraNodeWire {
+                                    pos: [0.4, 0.1, -2.9],
+                                    radius_m: 0.004,
+                                    parent: 255,
+                                },
+                                FloraNodeWire {
+                                    pos: [0.41, 0.1, -2.8],
+                                    radius_m: 0.003,
+                                    parent: 0,
+                                },
+                            ],
+                            sway_max_m: 0.01,
+                            sway_q: vec![[40, 0, 0], [127, 0, -20]],
+                        },
+                    ],
                     props: vec![PropWire {
                         id: 99,
                         kind: 1,

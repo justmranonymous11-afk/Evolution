@@ -7,7 +7,7 @@
   "2": {
     "channel": "macro",
     "gns2_scalar": "developed node count by organism",
-    "gns3_structured": "AOI articulated organisms (3D node pos/radius/parent/v_mem/mineral/8-tissue simplex, webs, pigment_nm, chromo_rgba, biolum_rgb, gut/atp) + modal sessile flora (K=4 modes + flow) + movable PhysicalProps"
+    "gns3_structured": "AOI articulated organisms (3D node pos/radius/parent/v_mem/mineral/8-tissue simplex, webs, pigment_nm, chromo_rgba, biolum_rgb, gut/atp) + sway solvers (K=4 modes, flow, node displacements) that name their organism or bring the nodes of a plant of its own + movable PhysicalProps"
   },
   "3": {
     "channel": "geology",
