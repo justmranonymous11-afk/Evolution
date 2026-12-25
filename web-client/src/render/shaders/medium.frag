@@ -78,12 +78,13 @@ vec3 starDisc(vec3 d) {
 }
 
 // Cheap sky for reflections and for looking up out of the water.
-vec3 skyDome(vec3 o, vec3 d, float dither, bool disc) {
+// `spread`: width of the bundle of directions one pixel looks into.
+vec3 skyDome(vec3 o, vec3 d, float spread, bool disc) {
   vec3 trans;
-  vec3 c = air(o, d, 0.0, 400.0, dither, trans);
+  vec3 c = air(o, d, 0.0, 400.0, 0.5, trans);
   vec2 k = sphere(o, d, uAir.w);
   vec3 q = normalize(o + d * k.y);
-  float tau = cloudTau(q, max(k.y, 2.0) * 0.02) / max(dot(q, d), 0.2);
+  float tau = cloudTau(q, max(k.y, 2.0) * spread) / max(dot(q, d), 0.2);
   float a = 1.0 - exp(-0.28 * tau); // forward scattering counts as passing through
   float mu = dot(q, uSun.xyz);
   vec3 lit = starLight(uAir.w, mu) * (0.10 + 0.05 * pow(sat(dot(d, uSun.xyz)), 8.0)) + skyLight(mu) * 0.30;
@@ -234,7 +235,7 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
       vec3 out_ = refract(d, -n, WATER_N);
       float mirror = dot(out_, out_) < 0.5 ? 1.0 : fresnel(c, 1.0 / WATER_N);
       vec3 above = vec3(0.0);
-      if (mirror < 0.999) above = skyDome(p + upHere * 0.02, normalize(out_), 0.5, true);
+      if (mirror < 0.999) above = skyDome(p + upHere * 0.02, normalize(out_), 0.02, true);
       // Beyond the critical angle the surface mirrors the water below it.
       vec3 back = reflect(d, -n);
       vec3 below = waterGlow(upHere, sea - 0.05, max(-dot(back, upHere), 0.05), 12.0, dot(back, starDir));
@@ -293,7 +294,7 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     vec3 water = color * waterTransmittance(path * murk) + waterGlow(up, sea - 0.01, slope, path * murk, dot(down, starDir)) * mix(0.6, 1.0, shade);
     vec3 back = reflect(d, n);
     back = normalize(back + up * (max(0.02 - dot(back, up), 0.0) + 1.2 * sqrt(waves.w) * (1.0 - min(seen, 1.0))));
-    vec3 sky = skyDome(p + up * 0.02, back, 0.5, false);
+    vec3 sky = skyDome(p + up * 0.02, back, 0.02 + 1.4 * sqrt(waves.w), false);
     color = mix(water, sky, mirror);
     // Star glint over the waves too small to draw; together with the drawn ones they have the slopes of the
     // streamed wind.
