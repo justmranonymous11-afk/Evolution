@@ -93,6 +93,8 @@ class LineView {
   /** Counts the ways followed, so pages of the one before are dropped. */
   private way = 0
   private pages: Line[] = []
+  /** The tick to stand at again once its page is there; a person who goes elsewhere ends that. */
+  private back: number | null = null
   private line: Line | null = null
   private at: StopAt[] = []
   private thread: Thread | null = null
@@ -145,10 +147,7 @@ class LineView {
     const { go } = this
     const press = (): void => {
       if (this.still) this.step(1)
-      else {
-        this.run.press()
-        this.wake()
-      }
+      else this.hold()
     }
     const release = (): void => this.run.release()
     go.addEventListener('pointerdown', (e) => {
@@ -197,10 +196,7 @@ class LineView {
       const on = document.activeElement
       if (on !== this.go && on?.matches('button:not(.line-stop), a[href], summary, input, select, textarea')) return false
       if (this.still) this.step(1)
-      else if (!this.run.held) {
-        this.run.press()
-        this.wake()
-      }
+      else if (!this.run.held) this.hold()
       return true
     }
     if (!down || this.table) return false
@@ -212,6 +208,12 @@ class LineView {
     return true
   }
 
+  private hold(): void {
+    this.back = null
+    this.run.press()
+    this.wake()
+  }
+
   /** One stored copy further back, or towards now; no faster than the cuts of a held key. */
   private step(by: number): void {
     if (performance.now() - this.lastCut < 1000 / CUTS_PER_S) return
@@ -221,6 +223,7 @@ class LineView {
   private jump(to: number): void {
     const next = Math.min(this.at.length - 1, Math.max(0, to))
     if (this.at.length === 0) return
+    this.back = null
     this.run.jump(next)
     this.show()
     this.rest()
@@ -228,22 +231,22 @@ class LineView {
 
   /** The other parent, in the same stored copy where that line has one. */
   private turn(): void {
-    const tick = this.at[this.run.at]?.tick ?? null
+    this.back = this.at[this.run.at]?.tick ?? null
     this.follow = this.follow === 'first' ? 'second' : 'first'
-    this.load(tick)
+    this.load()
     this.go.focus({ preventScroll: true })
   }
 
   // --- the record -----------------------------------------------------------------------------
 
-  /** Reads the line from the start; `back` is the tick to stand at again. */
-  private load(back: number | null = null): void {
+  /** Reads the line from the start. */
+  private load(): void {
     this.way++
     this.pages = []
-    void this.page(0, this.way, back)
+    void this.page(0, this.way)
   }
 
-  private async page(from: number, way: number, back: number | null): Promise<void> {
+  private async page(from: number, way: number): Promise<void> {
     let got: Got<Line>
     try {
       got = await this.source.get('GET /api/line/{world}/{id}', {
@@ -261,7 +264,7 @@ class LineView {
         this.go.hidden = false
         this.go.focus({ preventScroll: true })
         ;(from === 0 ? this.words : this.tail).replaceChildren(waiting())
-        void this.page(from, way, back)
+        void this.page(from, way)
       })
       if (from > 0) {
         this.tail.replaceChildren(box)
@@ -277,18 +280,21 @@ class LineView {
     }
     this.pages.push(got.value)
     const line = joined(this.pages)
-    const place = this.run.at
+    const { back } = this
     this.line = line
     this.at = stopsOf(line)
-    if (from === 0) {
-      const same = back === null ? 0 : this.at.findIndex((s) => s.tick <= back)
-      this.run.jump(Math.max(same, 0))
-    } else this.run.at = Math.min(place, this.at.length - 1)
+    // Later pages only add stops behind those that are there.
+    if (from === 0) this.run.jump(0)
+    const same = back === null ? -1 : this.at.findIndex((s) => s.tick <= back)
+    if (same >= 0) {
+      this.back = null
+      this.run.jump(same)
+    }
     this.lay()
     this.show()
     this.rest()
     // A page that does not go on would be asked for again and again.
-    if (line.next_step !== null && line.next_step > from) void this.page(line.next_step, way, null)
+    if (line.next_step !== null && line.next_step > from) void this.page(line.next_step, way)
   }
 
   private keyOf(s: StopAt): string {
@@ -340,6 +346,7 @@ class LineView {
         words: { world: this.world.id, tick: s.tick, id: s.id }, signal: this.gone.signal, keep_ms: FOR_GOOD,
       })
       this.bodies.set(key, got.state === 'answered' && got.value.world_key === this.line?.world_key ? got.value : 'none')
+      if (got.state === 'offline') this.again(key)
     } catch {
       return
     } finally {
@@ -349,6 +356,15 @@ class LineView {
     const shown = this.at[this.run.at]
     if (shown?.kind === 'copy' && this.keyOf(shown) === key) this.show()
     this.fetchBodies()
+  }
+
+  /** A body that did not come because the server was away is asked for once more after a while. */
+  private again(key: string): void {
+    const timer = setTimeout(() => {
+      this.bodies.delete(key)
+      this.fetchBodies()
+    }, 5000)
+    this.gone.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
   }
 
   // --- the thread -------------------------------------------------------------------------------
@@ -369,7 +385,7 @@ class LineView {
     for (const e of [this.go, this.other, this.window, this.foot]) e.hidden = line === null
     this.legend.replaceChildren()
     if (!line) return
-    this.go.disabled = this.table || this.at.length < 2
+    this.go.disabled = this.table
     this.other.textContent = this.follow === 'first' ? 'Follow the other parent' : 'Follow the first parent'
     this.other.hidden = line.births.with_two_parents === 0
     this.about.append(...sentence(followWords(line.follow, line.births), {
@@ -572,9 +588,12 @@ class LineView {
   private rest(): void {
     const s = this.at[this.run.at]
     if (!s || !this.line || !this.run.resting) return
-    const text = stopWords(s, this.line)
-    this.words.replaceChildren(...text.map((t, i) => make('p', { class: i === 0 ? 'line-said' : 'line-said more' }, ...this.pieces(t, s))))
-    this.spoken.textContent = [...this.words.children].map((p) => p.textContent).join(' ')
+    const said = stopWords(s, this.line).map((t, i) => make('p', { class: i === 0 ? 'line-said' : 'line-said more' }, ...this.pieces(t, s)))
+    const text = said.map((p) => p.textContent).join(' ')
+    // A page that arrives changes nothing here, and must not take the focus from a number.
+    if (this.words.querySelector('.line-said') && this.spoken.textContent === text) return
+    this.words.replaceChildren(...said)
+    this.spoken.textContent = text
   }
 
   /** Fills the numbers of a sentence with buttons that open their method sheet. */

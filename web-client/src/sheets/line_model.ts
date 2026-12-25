@@ -187,7 +187,7 @@ export function stopWords(s: StopAt, line: Line): string[] {
   const who = s.step === 0
     ? `The same body at tick {tick}: organism ${n(s.id)}${parts}.`
     : `Its ancestor at tick {tick}: organism ${n(s.id)}${parts}. {steps} back.`
-  return s.state === 'dormant' ? [who, 'Dormant here. There is no body to show.'] : [who]
+  return s.state === 'dormant' ? [who, 'Dormant here. There is no body to show.'] : s.portrait ? [who] : [who, notStored(line)]
 }
 
 /** The honest end, one of three. Empty until the last page has come. */
@@ -211,10 +211,9 @@ export const followWords = (follow: Line['follow'], births: Line['births']): str
   (follow === 'first' ? 'This follows the first parent.' : 'This follows the second parent where there is one.')
   + (births.total > 0 ? ' {share} % of births here have two.' : '')
 
-/** Said when the oldest copy on the line has no body to show, because bodies were not stored then. */
-export function noBodies(line: Line, stops: StopAt[]): string | null {
-  // No body is stored at all: then none was stored before now either.
-  if (line.portraits_from_tick === null) return `Bodies were not stored before tick ${n(line.tick)}.`
-  const missing = stops.some((s) => s.kind === 'copy' && s.state === 'awake' && !s.portrait)
-  return missing ? `Bodies were not stored before tick ${n(line.portraits_from_tick)}.` : null
-}
+/** With no body stored at all, none was stored before now either. */
+const notStored = (line: Line): string => `Bodies were not stored before tick ${n(line.portraits_from_tick ?? line.tick)}.`
+
+/** Said at the end of the thread when a copy on it has no body to show, because bodies were not stored then. */
+export const noBodies = (line: Line, stops: StopAt[]): string | null =>
+  line.portraits_from_tick === null || stops.some((s) => s.kind === 'copy' && s.state === 'awake' && !s.portrait) ? notStored(line) : null

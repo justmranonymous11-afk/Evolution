@@ -58,7 +58,9 @@ const { host, frame, cuts } = fakeHost({
 start(host)
 
 const find = (id: string): HTMLElement => document.getElementById(id) as HTMLElement
-find('case').textContent = `Case: ${query.get('case') ?? chosen.name}. Example answers, not a running world.`
+const live = query.get('case') === 'live'
+find('case').textContent = live ? 'A running server.' : `Case: ${chosen.name}. Example answers, not a running world.`
+if (live) find('stamp').textContent = 'Test page'
 const opener = (text: string, open: () => void): void => {
   const b = document.createElement('button')
   b.type = 'button'

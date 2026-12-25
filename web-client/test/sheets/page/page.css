@@ -24,6 +24,8 @@ nav button, nav a { border: 1px solid var(--rule); border-radius: 4px; padding: 
 #picture figcaption { position: absolute; left: 1.5rem; top: 1.5rem; }
 #chart { max-width: 40rem; margin-top: 1rem; }
 #said { font-family: "Source Serif 4", Georgia, serif; margin-top: 1rem; }
+/* On every picture that is taken of this page. */
+#stamp { position: fixed; top: 0; left: 0; z-index: 9; padding: 0 0.5rem; font-size: 0.75rem; color: var(--ink); background: var(--person); pointer-events: none; }
 #sheets { position: fixed; inset: 0; pointer-events: none; }
 /* The product's fonts, when they are in public/fonts; without them the page falls back. */
 @font-face { font-family: Inter; src: url("/fonts/inter.woff2") format("woff2"); font-weight: 100 900; }

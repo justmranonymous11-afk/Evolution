@@ -82,6 +82,8 @@ describe('what is said', () => {
     const l = line(bare)
     expect(noBodies(l, stopsOf(l))).toMatch(/^Bodies were not stored before tick [\d,]+\.$/)
     expect(noBodies(real(cut), stopsOf(real(cut)))).toBeNull()
+    const s = stopsOf(l).find((o) => o.kind === 'copy' && !o.portrait) as StopAt
+    expect(stopWords(s, l)[1]).toBe(noBodies(l, stopsOf(l)))
   })
 })
 
