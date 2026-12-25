@@ -81,8 +81,10 @@ ul { list-style: none; }
 
 .masthead { position: absolute; top: var(--edge); left: var(--edge); width: 17rem; }
 .masthead::before {
-  content: ""; position: absolute; z-index: -1; inset: calc(-1 * var(--edge)); right: -5rem; bottom: -3rem;
-  background: radial-gradient(ellipse at 0 0, var(--shade), rgb(4 8 11 / 0.5) 55%, transparent 100%);
+  content: ""; position: absolute; z-index: -1; inset: calc(-1 * var(--edge)); right: -11rem; bottom: -7rem;
+  /* It ends within its box, so it has no edge. */
+  background: radial-gradient(farthest-side ellipse at 0 0, var(--shade), rgb(4 8 11 / 0.62) 45%, rgb(4 8 11 / 0.26) 74%, transparent);
+  pointer-events: none;
   transition: opacity 160ms ease-out;
 }
 .opening .masthead::before, .acts-only .masthead::before, .bare .masthead::before, .hidden .masthead::before { opacity: 0; }

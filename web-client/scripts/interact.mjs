@@ -147,34 +147,23 @@ const play = async (ms, step = 100, stop = () => false) => {
   }
   return frames
 }
-/** Holds the clock of the page. A busy page may be past the asked moment already, so this asks again. */
-const hold = async () => {
-  for (let ahead = 1000; ; ahead *= 2) {
-    try {
-      await page.clock.pauseAt(await run('return Date.now() + arg', ahead))
-      return
-    } catch (e) {
-      if (ahead > 20_000) throw e
-    }
-  }
-}
-/** The page up to its first picture, with the clock almost standing still while the world answers. */
+/** The page up to its first picture. Its clock is held from the start and hardly moves while the world answers. */
 const begin = async (options = `pixels=${COARSE}&texture=0`, cells = true) => {
   await page.clock.install({ time: new Date('2026-12-25T12:00:00Z') })
+  await page.clock.pauseAt(new Date('2026-12-25T12:00:01Z'))
   await page.goto(`${values.url}/?world=${values.world}&opening=1&${options}`, { waitUntil: 'load' })
-  await until('app && document.getElementById("notice-text").textContent !== ""', 20)
-  const before = await run('return { text: document.getElementById("notice-text").textContent, hidden: getComputedStyle(document.getElementById("scene")).opacity }')
-  await hold()
   const slowly = async (code, ms) => {
     const end = Date.now() + Number(values.timeout) * 1000
     while (!(await run(`return Boolean(${code})`))) {
       if (Date.now() > end) throw new Error(`never: ${code}`)
       await page.clock.fastForward(ms)
-      await wait(100)
+      await wait(50)
     }
   }
-  await slowly(`app.world.ready && app.census !== null${cells ? ' && app.vitals.cells !== null' : ''}`, 2)
-  await slowly('opening.marks.shown', 50)
+  await slowly('app && document.getElementById("notice-text").textContent !== ""', 5)
+  const before = await run('return { text: document.getElementById("notice-text").textContent, hidden: getComputedStyle(document.getElementById("scene")).opacity }')
+  await slowly(`app.world.ready && app.census !== null${cells ? ' && app.vitals.cells !== null' : ''}`, 5)
+  await slowly('opening.marks.shown', 20)
   return before
 }
 /** When each sentence appeared, in milliseconds after `mark`. */
@@ -184,6 +173,8 @@ const times = (frames, mark) => {
   return said
 }
 const mark = (name) => run('return opening.marks[arg] ?? null', name)
+/** On time: the sentence before it first fades out, which takes 0.3 s. */
+const onTime = (t, wanted) => t !== null && t >= wanted - 20 && t <= wanted + 420
 const at = (said, words) => said.find(([, s]) => s.startsWith(words))?.[0] ?? null
 /** A picture in the asked resolution of this very moment: drawn again until it is loaded and exposed, with the clock held. */
 const shoot = async (name) => {
@@ -216,7 +207,7 @@ async function firstMinute() {
   const said = times(start, shown)
   for (const [words, when] of [['This planet is ', 1500], ['People wrote its physics', 7000], ['At tick ', 13_000], ['It goes on whether', 19_000]]) {
     const t = at(said, words)
-    check(`"${words.trim()}" at T+${when / 1000} s`, t !== null && near(t, when, 150), t === null ? 'never said' : `${t} ms`)
+    check(`"${words.trim()}" at T+${when / 1000} s`, onTime(t, when), t === null ? 'never said' : `${t} ms`)
   }
   check('nothing else is said', said.length === 4, said.map(([, s]) => s).join(' | '))
   const button = await mark('button')
@@ -241,7 +232,7 @@ async function firstMinute() {
   const told = times(after, arrived)
   for (const [words, when] of [['Organism ', 3000], ['Nobody has looked at this place', 14_000], ['Behind it is a line of parents', 20_000]]) {
     const t = at(told, words)
-    check(`"${words.trim()}" ${when / 1000} s after the arrival`, t !== null && near(t, when, 150), t === null ? 'never said' : `${t} ms`)
+    check(`"${words.trim()}" ${when / 1000} s after the arrival`, onTime(t, when), t === null ? 'never said' : `${t} ms`)
   }
   const acts = await mark('acts')
   const corners = await mark('corners')
