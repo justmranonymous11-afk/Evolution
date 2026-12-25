@@ -288,7 +288,7 @@ class Server:
 
     def wait_until_listening(self, deadline: float, stop: threading.Event) -> None:
         started = time.monotonic()
-        said = started
+        said, pause = started, 15.0
         while not self.listening.wait(0.1):
             if stop.is_set():
                 return
@@ -296,10 +296,10 @@ class Server:
                 raise LaunchError(f"the server ended with exit code {self.process.returncode} before it was ready")
             now = time.monotonic()
             if now > deadline:
-                raise LaunchError("the server did not get ready in time; --timeout sets how long to wait")
-            if now - said > 15:
-                said = now
-                say(f"still loading the world, {now - started:.0f} s")
+                raise LaunchError("the server was not ready within --timeout")
+            if now - said > pause:
+                said, pause = now, min(2 * pause, 300)
+                say(f"loading the world for {now - started:.0f} s; it repeats the ticks since its last snapshot, up to 8,191")
 
     def stop(self, hurry: threading.Event, by_user: bool = True) -> None:
         """Clean stop; a forced one after STOP_SECONDS or a second Ctrl-C. Committed ticks are safe in both."""
@@ -335,7 +335,7 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--checkpoints", type=Path, default=ROOT / "artifacts" / "qa_checkpoints", help="folder with the QA checkpoints")
     p.add_argument("--ticks-per-second", type=int, default=512, help="upper limit of the simulation speed (default: 512)")
     p.add_argument("--mem-budget", type=int, default=3500, metavar="MB", help="memory at which the server stops itself (default: 3500)")
-    p.add_argument("--timeout", type=float, default=900, metavar="SECONDS", help="how long to wait until the server is ready (default: 900)")
+    p.add_argument("--timeout", type=float, metavar="SECONDS", help="give up if the server is not ready by then (default: wait)")
     p.add_argument("--open", action="store_true", help="open the page in the default browser")
     a = p.parse_args(argv)
     if a.db and a.data:
@@ -447,7 +447,7 @@ def main(argv: list[str] | None = None) -> int:
         for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), on_signal)
-        deadline = time.monotonic() + a.timeout
+        deadline = time.monotonic() + a.timeout if a.timeout else float("inf")
         server = Server(command(a, port), lock)
         server.wait_until_listening(deadline, stop)
         if not stop.is_set():
@@ -464,7 +464,9 @@ def main(argv: list[str] | None = None) -> int:
             time.sleep(0.1)
         say("stopping")
         server.stop(hurry)
-        say("stopped" if server.process.returncode == 0 else f"the server ended with exit code {server.process.returncode}")
+        code = server.process.returncode
+        # A server that is still loading ends on the signal itself; it has written nothing.
+        say("stopped" if code in (0, -signal.SIGINT) else f"the server ended with exit code {code}")
         return 0
     except KeyboardInterrupt:  # during a build
         say("stopped")
