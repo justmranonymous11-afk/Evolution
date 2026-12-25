@@ -198,7 +198,7 @@ h1 { font-size: 1.25rem; font-weight: 600; letter-spacing: -0.01em; line-height:
 #sheets .sheet-band { left: var(--edge); width: auto; top: auto; bottom: var(--edge); height: 8rem; padding: 0.75rem 1.25rem; animation-name: rise; }
 @keyframes rise { from { opacity: 0; transform: translateY(16px); } }
 /* What a sheet would cover goes while it is open. "Why this one?" belongs to the sentence below it. */
-.sheeted .zoom, .banded .base, #hud:has(.sheet-46) #acts, .sheeted:not(:has([data-sheet="why"])) #narration { visibility: hidden; }
+.sheeted .zoom, .banded .base, #hud:has(.sheet-46) :is(#acts, #places), .sheeted:not(:has([data-sheet="why"])) #narration { visibility: hidden; }
 .banded #scale { visibility: visible; }
 .banded .base { bottom: calc(var(--edge) + 9rem); }
 .banded #card { max-height: calc(100% - 2 * var(--edge) - 13rem); }

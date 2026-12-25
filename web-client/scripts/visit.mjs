@@ -194,7 +194,17 @@ async function shoot(name, what) {
   const again = 'app.wake(); app.draw(app.renderer, performance.now())'
   // Nothing moves while the picture is made; afterwards the page has the time that passed.
   const from = Date.now()
-  if (real) await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000)
+  // The clock can only be stopped at a time to come, and a busy page is late.
+  let ahead = 2000
+  while (real) {
+    try {
+      await page.clock.pauseAt(await page.evaluate(() => Date.now()) + ahead)
+      break
+    } catch (e) {
+      if (ahead > 30_000) throw e
+      ahead *= 2
+    }
+  }
   // Everything has to be there, first at the coarse resolution, where a frame costs little, then at the full one.
   for (const [pixels, least] of [[COARSE, 4], [values.pixels, 1]]) {
     await run('app.options.pixelRatio = app.settings.pixelRatio = Number(arg)', pixels)
@@ -213,7 +223,7 @@ async function shoot(name, what) {
   await run('app.options.pixelRatio = app.settings.pixelRatio = Number(arg); app.wake()', COARSE)
   if (real) {
     await page.clock.resume()
-    await page.clock.fastForward(Math.max(0, Date.now() - from - 1000))
+    await page.clock.fastForward(Math.max(0, Date.now() - from - ahead))
   }
   list.push(`${file}\n    ${what}\n    ${source()}`)
   used.clear()

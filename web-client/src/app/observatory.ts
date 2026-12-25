@@ -46,6 +46,9 @@ export interface Stage {
   subsolar?: V3
 }
 
+/** The tick a stage is of: that of its bodies, or of its planet when it has none. */
+const tickOf = ({ world: { life, planet } }: Stage): number => Math.floor(life.newest ? life.tick : planet.newest?.tick ?? 0)
+
 export interface Move {
   atOnce?: boolean
   durationMs?: number
@@ -137,6 +140,8 @@ export class Observatory {
   /** The browser has taken the graphics device away. */
   private lost = false
   private lastHudAt = 0
+  /** What the readings were last written for: they follow a cut to a stored picture and back at once. */
+  private read: Stage | null = null
   private frameMs = 16
   private sharpness = 1
   private drawnRatio = 0
@@ -887,16 +892,17 @@ export class Observatory {
   /** Readings and labels, a few times a second. */
   private track(now: number): void {
     const moving = this.nav?.moving ?? false
-    if (now - this.lastHudAt < (moving ? 100 : 250)) return
+    if (now - this.lastHudAt < (moving ? 100 : 250) && this.read === this.stage) return
     const passed = now - this.lastHudAt
     this.lastHudAt = now
+    this.read = this.stage
     const { nav, hud, vitals, world } = this
     this.trackLink(now)
     const held = vitals.held ?? (this.census && { tick: this.census.tick, living: this.census.population, dormant: null })
     if (world.planet.newest) {
       hud.setWorld({
         name: this.clock.name,
-        tick: this.renderer ? this.now.drawn.value : this.now.tick.value,
+        tick: this.stage ? tickOf(this.stage) : this.renderer ? this.now.drawn.value : this.now.tick.value,
         // The count is of today, so it does not stand beside another tick.
         living: this.stage ? null : held?.living ?? null,
         dormant: this.stage ? null : held?.dormant ?? null,
