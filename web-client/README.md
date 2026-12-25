@@ -75,13 +75,18 @@ Computed from those:
   streamed one. Of 8,192 bodies on the reference world 5% stood more than 10 cm off, 1% more than
   50 cm and the furthest 1.6 m, all near the edge of a cell beside steep relief. A body near the bed
   is turned as a whole with the slope under it. Shapes are never changed.
+- A body that grows is drawn with its shape from before, moved by its streamed nodes of now, until its new
+  shape is built by a worker. Its new nodes are missing from the picture for that time.
 - The tint of living carbon has the mean pigment of the organisms counted in each cell, weighted by
   their size. Before the first count there is no tint, and carbon in a cell without counted
   organisms is left untinted.
 - Light scattered in air, cloud and water uses fixed coefficients: clear air, coastal sea water in
   which one sees about 8 m far, and Lacis and Hansen's reflectance for the streamed cloud optical
   depth. The horizon under water, the fog before it and the light on the bed come from the same
-  absorption and scattering.
+  absorption and scattering. One factor is set by eye: water close to the bed glows up to 34% less, for
+  the light a bed takes up.
+- The star sets softly over the width of the terminator, and high ground keeps some light of the sky
+  after sunset. Both widths are set by eye.
 - Shadows of the relief on ground, sea and cloud are cast by the drawn ground.
 - The colour of the land: pale sand where the streamed rain is low, dark soil where it is high; iron red
   where it is warm, grey brown where it is cold; darker on older crust; bright sediment on low land and
@@ -101,7 +106,9 @@ Illustrative, there to give scale and depth, and not simulated:
   streamed elevation to the sea, and the rivers it forms cut in by the stream power law, the coast frayed by
   noise beforehand. What this adds is balanced, so every cell keeps its streamed mean elevation: within
   0.12 m on the reference world. It adds 0.5 m of relief to a typical land cell and up to 2 m to one in
-  the mountains. The streamed river channel is zero everywhere on that world and is not used
+  the mountains. The streamed river channel is zero everywhere on that world and is not used. The land is
+  smooth until this is worked out, once after loading: about 4 s of processor
+  time on the development machine
 - gentle slopes shaded up to 2.6 times steeper than they are from orbit, as on a relief map
 - the shape of clouds. The stream gives one optical depth per cell; the wisps, their frayed edges and
   their stretching along the streamed wind are ours. The depth is interpolated between cells, so
