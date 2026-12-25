@@ -77,6 +77,11 @@ void main() {
   float rugged = 0.0;
   float cut = 0.0;    // height the rivers have left (+) or taken (-) against the streamed ground, metres
   float river = 0.0;
+  if (uLamp.z > 0.5) {
+    // Broad tones, one to seven metres wide.
+    rugged = texture(uNoise, p / 27.0).r - 0.5 + 0.7 * (texture(uNoise, p / 8.3 + 0.19).g - 0.5);
+    grain += rugged * 0.24;
+  }
   if (uLamp.z > 0.5 && px > 0.008) {
     // Hills and valleys between the streamed cells, seen from afar.
     float far = smoothstep(0.008, 0.035, px) * smoothstep(1.0, 0.0, below);
@@ -89,8 +94,6 @@ void main() {
     n = normalize(dir - g);
     cut *= far;
     river = land.a * far;
-    rugged = (texture(uNoise, p / 27.0).r - 0.5 + 0.7 * (texture(uNoise, p / 8.3 + 0.19).g - 0.5)) * smoothstep(0.004, 0.03, px);
-    grain += rugged * 0.22;
   }
   if (uLamp.z > 0.5 && px < 0.06) {
     vec4 seen = 1.0 - smoothstep(vec4(0.03, 0.0060, 0.0014, 0.00034), vec4(0.06, 0.018, 0.0045, 0.0012), vec4(px));
@@ -168,7 +171,7 @@ void main() {
   float snow = share * (1.0 - 0.35 * bare);
   if (uLamp.z > 0.5) {
     // Illustrative inside a cell: snow slides off steep faces and leaves gullies and the snow line ragged.
-    float hold = share * 1.30 + 0.45 * rugged - 1.25 * smoothstep(0.26, 0.60, 1.0 - dot(n, dir)) - 0.10;
+    float hold = share * 1.30 + 0.45 * rugged - 1.25 * smoothstep(0.30, 0.62, slope) - 0.10;
     snow = share * smoothstep(0.0, 0.50, hold);
   }
   snow *= smoothstep(0.0, 0.25, -below);

@@ -82,7 +82,11 @@ Computed from those:
   which one sees about 8 m far, and Lacis and Hansen's reflectance for the streamed cloud optical
   depth. The horizon under water, the fog before it and the light on the bed come from the same
   absorption and scattering.
-- Shadows of the relief on ground, sea and cloud are cast by the streamed ground.
+- Shadows of the relief on ground, sea and cloud are cast by the drawn ground.
+- The colour of the land: pale sand where the streamed rain is low, dark soil where it is high; iron red
+  where it is warm, grey brown where it is cold; darker on older crust; bright sediment on low land and
+  bare rock on high land, steep faces and uplifted crust. The colours themselves are ours: the stream
+  gives no rock or soil type beyond continental or oceanic.
 
 Streamed but not drawn: **anchored flora**. The stream gives an anchor, sway and local flow for each,
 but no size or shape, so there is nothing true to draw. The panel gives their number, and their
@@ -92,6 +96,13 @@ rivers, ash, humidity, props) are decoded and left aside.
 Illustrative, there to give scale and depth, and not simulated:
 
 - grain, ripples and small relief of the ground, waves and light caustics
+- the land between two cell centres as seen from more than about 40 m: the course of the coast, hills,
+  and valleys cut by rivers. It is grown once from what is streamed: rain falls as streamed, runs down the
+  streamed elevation to the sea, and the rivers it forms cut in by the stream power law, the coast frayed by
+  noise beforehand. What this adds is balanced, so every cell keeps its streamed mean elevation: within
+  0.12 m on the reference world. It adds 0.5 m of relief to a typical land cell and up to 2 m to one in
+  the mountains. The streamed river channel is zero everywhere on that world and is not used
+- gentle slopes shaded up to 2.6 times steeper than they are from orbit, as on a relief map
 - the shape of clouds. The stream gives one optical depth per cell; the wisps, their frayed edges and
   their stretching along the streamed wind are ours. The depth is interpolated between cells, so
   neighbours with thick cloud join into one system, and every cell is balanced to keep its streamed
@@ -108,7 +119,7 @@ Illustrative, there to give scale and depth, and not simulated:
 - exposure, underwater white balance, the contrast of the picture from orbit, focus blur and the
   optional observer lamp
 
-The "Fine texture" button or `texture=0` turns off the first six; what is left of the ground, sea and
+The "Fine texture" button or `texture=0` turns off the first eight; what is left of the ground, sea and
 clouds is then only streamed values, smoothed between cells.
 
 Two cut-aways help the eye on the way down and have no effect on other views: clouds open while the

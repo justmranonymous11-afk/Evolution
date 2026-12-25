@@ -183,7 +183,7 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     float bent = slope - min(t, 2.0) / (2.0 * uCam.w);
     // The bed takes up light that open water would scatter on, so the water just above it is darker.
     float clear = uCam.w - uWorld.x - textureLod(uField4, up, 0.0).w;
-    vec3 glow = waterGlow(up, uCam.w, bent, t * murk, dot(d, starDir)) * (1.0 - 0.42 * exp(-max(clear, 0.0) / 2.0));
+    vec3 glow = waterGlow(up, uCam.w, bent, t * murk, dot(d, starDir)) * (1.0 - 0.34 * exp(-max(clear, 0.0) / 2.0));
     color = color * waterTransmittance(t * murk) + glow;
     return vec4(min(color, vec3(400.0)), t);
   }

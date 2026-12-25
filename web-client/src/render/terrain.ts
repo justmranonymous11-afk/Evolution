@@ -20,13 +20,14 @@ const HILLS = 0.12
 /** Rounds of flow and erosion, how fast a river cuts, and the square root of the least flow that does. */
 const ROUNDS = 3
 const CUT = 0.6
+const SPRING = 0.7
 /** Young mountains stand in harder rock: there a river cuts at this share of the pace. */
 const HARD = 0.25
-const SPRING = 0.7
 /** Steepest slope beside a river, metres per metre: anything steeper slides into it. */
 const TALUS = 1.6
 /** Share of what is too steep that slides in one round. */
 const SLIDE = 0.5
+/** Rounds that find the height to give back to each cell. */
 const BALANCE_ROUNDS = 24
 /** Share of a texel's unevenness that wears off in a round. */
 const WEAR = 0.5
