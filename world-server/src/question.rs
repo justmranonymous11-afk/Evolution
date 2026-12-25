@@ -3,7 +3,7 @@
 //! The bars come from verification/gates.toml when the program is built. The scores of earlier worlds
 //! come from artifacts/swim_scores.jsonl, which scripts/swim_scores.py collects; the tests of a world
 //! on this server from its record.
-use crate::{about, record::Origin};
+use crate::{about, history, record::Origin};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -116,8 +116,10 @@ fn answer(world: u32, origin: &Origin, runs: bool, own: &[Value]) -> Result<Valu
         .iter()
         .filter(|t| speed(t).is_some())
         .max_by(|a, b| speed(a).partial_cmp(&speed(b)).unwrap_or(std::cmp::Ordering::Equal));
-    // The same seed under other physics is another world.
-    let earlier = tests.iter().filter(|t| is(t, "reached_both") && !is(t, "counts_now"));
+    // The same seed under other physics is another world. A side test or a variant of today's engine is not
+    // an earlier world.
+    let gone = |t: &&Value| t["engine_format"] != history::FORMAT;
+    let earlier = tests.iter().filter(|t| is(t, "reached_both") && !is(t, "counts_now")).filter(gone);
     let earlier: BTreeSet<_> =
         earlier.map(|t| (t["seed"].to_string(), t["profile"].to_string())).collect();
     let newest = own.first();
@@ -159,14 +161,17 @@ fn answer(world: u32, origin: &Origin, runs: bool, own: &[Value]) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sim_life::profile::PhysicsProfile;
 
     fn origin() -> Origin {
-        Origin::new(7, &"ab".repeat(32), 0, std::time::SystemTime::now())
+        Origin::new(0, 7, &"ab".repeat(32), 0, std::time::SystemTime::now())
     }
 
     #[test]
     fn every_stored_score_is_whole_and_says_where_it_is_from() {
         let mut ids = BTreeSet::new();
+        let mut repeats = 0;
+        let rate_now = PhysicsProfile::V21R2.switches().mutation_rate;
         for line in SCORES.lines() {
             let t: Value = serde_json::from_str(line).unwrap();
             assert!(ids.insert(t["id"].to_string()), "{line}");
@@ -174,11 +179,30 @@ mod tests {
             assert_eq!(t["bodies"] == 0, t["speed_over_drift"].is_null(), "{line}");
             assert_eq!(t["bodies"] == 0, t["steering_gain_mm"].is_null(), "{line}");
             // Only the present physics tested in the present way counts, and nothing else does.
-            let now = t["engine_format"] == 15 && t["profile"] == "v21-r2" && t["way"] == WAY;
+            let now = t["engine_format"] == 15 && t["profile"] == PhysicsProfile::V21R2.name() && t["way"] == WAY;
             assert_eq!(t["not_counted"].is_null(), now, "{line}");
             assert!(t["engine_commit"].is_null() || t["engine_commit"].as_str().unwrap().len() == 40);
+            // The mutation rate belongs to the physics, and another one is said in words.
+            let rate = t["mutation_rate"].as_f64();
+            if now {
+                assert_eq!(rate, Some(rate_now), "{line}");
+            } else if rate.is_some_and(|r| r != rate_now) {
+                assert_eq!((&t["way"], &t["not_counted"]["reason"]), (&json!("variant_mutation_rate"), &json!("variant")));
+                let said = format!("{} % in this world", rate.unwrap() * 100.0);
+                assert!(t["not_counted"]["text"].as_str().unwrap().contains(&said), "{line}");
+            }
+            // A repeat names a row that is there and says the same.
+            if let Some(first) = t["repeat_of"].as_str() {
+                let first = stored().iter().find(|f| f["id"] == first).unwrap();
+                for key in ["seed", "tick", "profile", "mutation_rate", "way", "speed_over_drift", "steering_gain_mm", "bodies"] {
+                    assert_eq!(t[key], first[key], "{line}");
+                }
+                repeats += 1;
+            }
         }
-        assert!(ids.len() > 300);
+        assert!(ids.len() > 300 && repeats >= 4);
+        let of = |way: &str| stored().iter().filter(|t| t["way"] == way).count();
+        assert!(of("variant_mutation_rate") >= 8 && of("variant_touched_copy") >= 14);
     }
 
     #[test]
@@ -191,6 +215,9 @@ mod tests {
         // side test.
         assert_eq!((&a["counted"]["worlds"], &a["counted"]["passed"]), (&json!(2), &json!(0)));
         assert_eq!(a["earlier_reached_both"], 4);
+        // Faster evolution of the same physics is no world of its own, and no earlier one either.
+        let variant = |t: &Value| t["way"] == "variant_mutation_rate";
+        assert!(a["tests"].as_array().unwrap().iter().filter(|t| variant(t)).all(|t| t["counts_now"] == false));
         let early = a["tests"].as_array().unwrap().iter().filter(|t| t["reached_both"] == true);
         assert!(early.into_iter().all(|t| t["not_counted"]["reason"] == "variant" && t["counts_now"] == false));
 
@@ -200,6 +227,10 @@ mod tests {
                    "profile": "v21-r2", "way": WAY, "speed_over_drift": 3.4, "steering_gain_mm": gain, "directions": null,
                    "bodies": 32, "group_rule": 1, "not_counted": null, "repeat_of": repeat, "has_paths": false})
         };
+        let mut faster = test("7-1", 1, 1.0, Value::Null);
+        faster["not_counted"] = json!({"reason": "variant", "text": "…"});
+        let a = answer(0, &origin(), true, &[faster]).unwrap();
+        assert_eq!((&a["counted"]["worlds"], &a["earlier_reached_both"]), (&json!(2), &json!(4)));
         let own = [test("7-2-r", 2, -1.0, json!("7-2")), test("7-2", 2, 1.0, Value::Null)];
         let a = answer(0, &origin(), true, &own).unwrap();
         assert_eq!((&a["counted"]["worlds"], &a["counted"]["passed"]), (&json!(3), &json!(1)));
@@ -223,7 +254,7 @@ mod tests {
             serde_json::from_str(&kept.answer(0, origin, tick, runs, own).unwrap()).unwrap()
         };
         let own = [json!({"id": "own", "tick": 9, "seed": 7, "bodies": 0, "not_counted": null})];
-        let other = Origin::new(8, &"cd".repeat(32), 0, std::time::SystemTime::now());
+        let other = Origin::new(0, 8, &"cd".repeat(32), 0, std::time::SystemTime::now());
         for (origin, tick, runs, own) in
             [(&here, 5, true, &own[..0]), (&here, 6, true, &own[..0]), (&here, 9, true, &own), (&here, 9, false, &own), (&other, 9, false, &own)]
         {
