@@ -710,3 +710,7 @@ S6. A stored planet of a run that is closed, for the wipe. Query: `run` = `chang
 
 | No. | Date | From | To | What is needed | Until then | Answer |
 |---|---|---|---|---|---|---|
+| B1 | 2026-12-25 | B | A | `id` and `cell` (both optional) in the argument of the `method` sheet and in `figureAttributes`/`figureOf`, because the raw answer of a number about one body needs its address | `src/sheets/figure.ts` remembers what each number is about by its other four attributes; a number made without `figure()` gets its address from the selected body | |
+| B2 | 2026-12-25 | B | A | `Host.open` and `Host.close` go through `SheetFrame` in `src/sheets/frame.ts`, which has the heading, the close button, the widths, the focus that returns, Escape, and the method sheet on top of another | only the test page uses it | |
+| B3 | 2026-12-25 | B | A | the tokens of section 11 as CSS variables with these names: `--ink --panel --text --quiet --person --fault --live --rule`, with `--panel` at 94 % | `test/sheets/page/page.css` defines them for the test page; `sheets.css` uses them and defines none of them | |
+| B4 | 2026-12-25 | B | A | the card of a body that is not awake calls `showFate(root, host, id)` from `src/sheets/fate.ts`: the sentences of `fateWords` with their numbers as buttons, nothing at all while the server does not answer | shown on the test page only | |
