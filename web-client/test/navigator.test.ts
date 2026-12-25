@@ -119,7 +119,7 @@ describe('navigator', () => {
     let turns = 0
     for (let k = 0; k < 24; k++) {
       const dir = unit([Math.sin(k * 2.4), Math.cos(k * 2.4), Math.sin(k * 1.7)])
-      const n = new Navigator(steep, { dir, height: Math.max(0, steep.ground(dir)), distance: 340, heading: k, tilt: 0, shift: [0, 0] })
+      const n = new Navigator(steep, { dir, height: 0, distance: 340, heading: k, tilt: 0, shift: [0, 0] })
       let now = 0
       let v = n.update(now)
       const g = gripIn(steep, v, 0.42 + 0.02 * (k % 9), 0.32 + 0.05 * (k % 8))
@@ -135,6 +135,30 @@ describe('navigator', () => {
       }
     }
     expect(held / turns).toBeGreaterThan(0.9)
+  })
+
+  it('lands on the ground after a view from afar that was over land at sea level', () => {
+    const hill: Terrain = { radiusM: 80, seaLevelM: 0, ground: () => 2.5 }
+    const n = new Navigator(hill, { ...start, height: 0, distance: 340, tilt: 0 })
+    const g = gripIn(hill, n.update(0), 0.45, 0.6)
+    let v = n.update(16)
+    for (let now = 0; v.distance > 0.8; now += 100_000) {
+      n.zoom(0.7, g)
+      v = settle(n, now)
+      expect(slip(hill, v, g)).toBeLessThan(0.5)
+    }
+    expect(v.height).toBeCloseTo(2.5, 6)
+    // And after a flight that the hand has broken off on the way.
+    n.jumpTo({ ...start, height: 0, distance: 340, tilt: 0 })
+    n.update(0)
+    n.flyTo({ ...start, dir: unit([0.5, -0.6, 0.4]), height: 2.52, distance: 0.4 }, 0)
+    expect(n.update(1500).distance).toBeGreaterThan(6)
+    n.zoom(1, null)
+    for (let now = 2000; v.distance > 0.8 || now === 2000; now += 100_000) {
+      n.zoom(0.7, null)
+      v = settle(n, now)
+    }
+    expect(v.height).toBeCloseTo(2.5, 6)
   })
 
   it('lets go of the place once the view is moved in another way', () => {

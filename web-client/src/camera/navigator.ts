@@ -14,6 +14,8 @@ export interface Terrain {
 /** Seconds for the view to close most of the gap to where the controls point. */
 const SETTLE_S = 0.09
 const MAX_TILT = 1.95
+/** Closer than this the focus keeps its height over the ground, for example at a body in open water. */
+const LIFTED_M = 6
 /** A held place is seen no further off than this many times the distance of the focus, and no flatter than this. */
 const HELD_REACH = 3
 const HELD_COS = 0.1
@@ -39,7 +41,7 @@ export const naturalTilt = (distance: number): number =>
 export function focusHeight(t: Terrain, dir: V3, distance: number, lift: number): number {
   const ground = t.ground(dir)
   const far = smoothstep(Math.log(6), Math.log(60), Math.log(distance))
-  const near = 1 - smoothstep(Math.log(1), Math.log(6), Math.log(distance))
+  const near = 1 - smoothstep(Math.log(1), Math.log(LIFTED_M), Math.log(distance))
   return lerp(ground + lift * near, Math.max(ground, t.seaLevelM), far)
 }
 
@@ -156,7 +158,7 @@ export class Navigator {
   private goal: View
   /** On its way to `goal`, before the ground is taken into account. */
   private free: View
-  private lift = 0.01
+  private lift = 0
   /** Tilt added by hand or by a flight on top of `naturalTilt`. */
   private lean = 0
   private flight: { path: Flight; start: number } | null = null
@@ -199,9 +201,12 @@ export class Navigator {
     this.keepLift(v)
   }
 
-  /** Height of the focus over where it rides by itself. From afar that is the sea surface, not the bed. */
+  /**
+   * Height of the focus over the ground it rides on. From afar it rides by itself, and what a view from
+   * there has for a height, such as sea level over a continent, says nothing about how it should land.
+   */
   private keepLift(v: View): void {
-    this.lift = v.height - focusHeight(this.terrain, v.dir, v.distance, 0)
+    this.lift = v.distance < LIFTED_M ? v.height - focusHeight(this.terrain, v.dir, v.distance, 0) : 0
   }
 
   /** Fly to `to`. With `target`, the focus then stays on that moving planet-centred point. */
