@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { carryHeading, focusHeight, naturalTilt, Navigator, type Terrain } from '../src/camera/navigator'
-import { compass, MAX_DISTANCE, MIN_DISTANCE, metresPerPixel, type View } from '../src/camera/view'
-import { dot, scale, sub, unit, type V3 } from '../src/geo/vec'
+import { compass, MAX_DISTANCE, MIN_DISTANCE, metresPerPixel, poseOf, toScreen, type View } from '../src/camera/view'
+import { add, dot, scale, sub, unit, type V3 } from '../src/geo/vec'
 
 const BED = -6
 const terrain: Terrain = { radiusM: 80, seaLevelM: 0, ground: () => BED }
@@ -65,6 +65,34 @@ describe('navigator', () => {
     const v = settle(n, 20_000)
     const gap = (d: V3): number => Math.acos(Math.min(1, dot(d, at)))
     expect(gap(v.dir) / gap(start.dir)).toBeCloseTo(0.5, 3)
+  })
+
+  it.each([[0.5, 0.25], [0.66, 0.6], [0.42, 0.7]])('keeps a place at (%f, %f) in the picture from the planet to the bed', (x, y) => {
+    const n = nav({ distance: 340, height: 0, tilt: 0 })
+    let now = 0
+    n.update(now)
+    const seen = (v: View, at: V3): { x: number; y: number } => toScreen(poseOf(v, 80), [0, 0], scale(at, 80 + BED), 1, 1)
+    // The ground under the pointer: the focus moved by the pointer's offset, seen straight from above.
+    const { north, east } = compass(start.dir)
+    const reach = 2 * 340 * Math.tan(Math.PI / 12)
+    const at = unit(add(start.dir, scale(add(scale(east, (x - 0.5) * reach * 0.3), scale(north, (0.5 - y) * reach * 0.3)), 1 / 80)))
+    n.jumpTo({ ...start, distance: 340, height: 0, heading: 0, tilt: 0 })
+    let last = n.update((now += 16))
+    while (last.distance > 0.8) {
+      const from = seen(last, at)
+      n.zoom(0.68, at)
+      const v = settle(n, now)
+      now += 100_000
+      const to = seen(v, at)
+      // It may drift slowly while the focus sinks from the surface, but stays in the middle half.
+      expect(Math.hypot(to.x - from.x, to.y - from.y)).toBeLessThan(0.05)
+      expect(Math.max(Math.abs(to.x - 0.5), Math.abs(to.y - 0.5))).toBeLessThan(0.25)
+      expect((Math.acos(Math.min(1, dot(v.dir, last.dir))) * 80) / last.distance).toBeLessThan(0.6)
+      last = v
+    }
+    expect(Math.acos(Math.min(1, dot(last.dir, at))) * 80).toBeLessThan(2)
+    // The view has gone down to the bed with it, not stayed at the surface.
+    expect(last.height).toBeCloseTo(BED, 2)
   })
 
   it('follows a moving body until the hand takes over or it is gone', () => {

@@ -1,6 +1,8 @@
 /** Turns pans, zooms, flights and following into one smooth view. Knows nothing about the DOM. */
-import { add, clamp, cross, dot, lerp, scale, slerpDir, smoothstep, sub, unit, type V3 } from '../geo/vec'
-import { clearGround, compass, Flight, MAX_DISTANCE, MIN_DISTANCE, metresPerPixel, type View } from './view'
+import { add, clamp, cross, dot, lerp, qArc, qRotate, scale, slerpDir, smoothstep, sub, unit, type V3 } from '../geo/vec'
+import {
+  clearGround, compass, Flight, MAX_DISTANCE, MIN_DISTANCE, metresPerPixel, poseOf, screenRay, toScreen, type View,
+} from './view'
 
 export interface Terrain {
   radiusM: number
@@ -12,6 +14,8 @@ export interface Terrain {
 /** Seconds for the view to close most of the gap to where the controls point. */
 const SETTLE_S = 0.09
 const MAX_TILT = 1.95
+/** A place held under the pointer comes down from the horizon to this many times the distance of the focus. */
+const HELD_REACH = 3
 
 /** Looking straight down on the planet, leaning over towards the ground close up. */
 export const naturalTilt = (distance: number): number =>
@@ -34,6 +38,44 @@ export function carryHeading(from: V3, heading: number, to: V3): number {
   const b = compass(to)
   const flat = sub(ahead, scale(to, dot(ahead, to)))
   return Math.atan2(dot(flat, b.east), dot(flat, b.north))
+}
+
+/** Distance along `ray` to the sphere of radius `r`, from outside; Infinity if it passes by. */
+function toSphere(eye: V3, ray: V3, r: number): number {
+  const b = dot(eye, ray)
+  const c = dot(eye, eye) - r * r
+  const d = b * b - c
+  return c > 0 && b < 0 && d > 0 ? -b - Math.sqrt(d) : Infinity
+}
+
+/**
+ * The view `to` with its focus moved so that the ground point `at` shows where it does in `from`. The
+ * eye leans over and sinks from the sea surface to the bed as it nears, which would push the place out
+ * of the picture.
+ */
+function holdPoint(t: Terrain, at: V3, from: View, to: View, lift: number): View {
+  const middle: [number, number] = [0, 0]
+  const r = t.radiusM + t.ground(at)
+  const { x, y, depth } = toScreen(poseOf(from, t.radiusM), middle, scale(at, r), 1, 1)
+  if (depth <= 0) return to
+  const reach = Math.max(depth, HELD_REACH * to.distance)
+  let v = to
+  let high = y
+  for (let i = 0; i < 24; i++) {
+    const pose = poseOf(v, t.radiusM)
+    const ray = screenRay(pose, middle, x, high, 1, 1)
+    const far = toSphere(pose.eye, ray, r)
+    if (far * dot(ray, pose.forward) > reach * 1.0001) {
+      high = lerp(high, 0.5, 0.2)
+      continue
+    }
+    const hit = unit(add(pose.eye, scale(ray, far)))
+    const dir = unit(qRotate(qArc(hit, at), v.dir))
+    const gap = Math.hypot(...sub(hit, at))
+    v = { ...v, dir, heading: carryHeading(v.dir, v.heading, dir), height: focusHeight(t, dir, v.distance, lift) }
+    if (gap * r < 1e-4 * v.distance) break
+  }
+  return v
 }
 
 export class Navigator {
@@ -84,7 +126,12 @@ export class Navigator {
 
   private adopt(v: View): void {
     this.lean = v.tilt - naturalTilt(v.distance)
-    this.lift = v.height - this.terrain.ground(v.dir)
+    this.keepLift(v)
+  }
+
+  /** Height of the focus over where it rides by itself. From afar that is the sea surface, not the bed. */
+  private keepLift(v: View): void {
+    this.lift = v.height - focusHeight(this.terrain, v.dir, v.distance, 0)
   }
 
   /** Fly to `to`. With `target`, the focus then stays on that moving planet-centred point. */
@@ -109,7 +156,7 @@ export class Navigator {
   release(): void {
     if (!this.target) return
     this.target = null
-    this.lift = this.goal.height - this.terrain.ground(this.goal.dir)
+    this.keepLift(this.goal)
   }
 
   /** Shift the focus on screen, for example to make room for a panel. */
@@ -162,11 +209,14 @@ export class Navigator {
     this.takeOver()
     const g = this.goal
     const distance = clamp(g.distance * factor, MIN_DISTANCE, MAX_DISTANCE)
+    const tilt = clamp(naturalTilt(distance) + this.lean, 0, MAX_TILT)
     if (at && !this.target) {
       const dir = slerpDir(g.dir, at, 1 - distance / g.distance)
-      g.heading = carryHeading(g.dir, g.heading, dir)
-      g.dir = dir
+      const near = { ...g, dir, heading: carryHeading(g.dir, g.heading, dir), distance }
+      const height = focusHeight(this.terrain, dir, distance, this.lift)
+      Object.assign(g, holdPoint(this.terrain, at, near, { ...near, tilt, height }, this.lift))
     }
+    g.tilt = tilt
     g.distance = distance
   }
 

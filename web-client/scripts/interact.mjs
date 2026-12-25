@@ -93,14 +93,14 @@ try {
 
   // Drag: the ground stays under the pointer.
   const mid = [width / 2, height / 2 - 20]
-  const held = await run('return app.groundAt(arg[0], arg[1])', mid)
+  const grip = await run('return app.groundAt(arg[0], arg[1])', mid)
   await page.mouse.move(...mid)
   await page.mouse.down()
   await page.mouse.move(mid[0] + 60, mid[1] + 25, { steps: 4 })
   await page.mouse.move(mid[0] + 120, mid[1] + 50, { steps: 4 })
   await page.mouse.up()
   await settle()
-  const at = await onScreen(held)
+  const at = await onScreen(grip)
   const off = at ? Math.hypot(at[0] - mid[0] - 120, at[1] - mid[1] - 50) : Infinity
   check('drag carries the ground along', off < 40, `${off.toFixed(0)} px from the pointer after 130 px`)
 
@@ -136,7 +136,13 @@ try {
     last = v
     turns++
   }
-  check('wheel zooms from the planet to the sea bed', last.distance <= 0.8 && steady, `${turns} turns, ${last.distance.toFixed(2)} m away`)
+  // The distance alone is to the focus, which could be anywhere: it has to be down on the bed.
+  const over = await run('const v = app.nav.view; return v.height - app.terrain.ground(v.dir)')
+  check('wheel zooms from the planet to the sea bed', last.distance <= 0.8 && steady && Math.abs(over) < 0.1,
+    `${turns} turns, ${last.distance.toFixed(2)} m away, focus ${(100 * over).toFixed(0)} cm over the bed`)
+  const held = await onScreen(seen.up)
+  check('and keeps the place in the picture', held !== null && held[0] > 0 && held[0] < width && held[1] > 0 && held[1] < height,
+    held ? `at ${held.map((c) => c.toFixed(0))} of ${width},${height}` : 'out of sight')
   check('no jump on the way', jump < 0.6, `at most ${jump.toFixed(2)} of the distance sideways in one turn`)
   const wide = await run(`return document.getElementById('place-list').classList.contains('folded')`)
   check('the list of places is folded near organisms', wide)
