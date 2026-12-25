@@ -1,0 +1,17 @@
+How to run these programs
+Run cargo build --release inside this folder. WORLD is a .gnsz file; profile none keeps the physics it was saved with. Set RAYON_NUM_THREADS.
+- payoff ride WORLD PROFILE KIND SPEED TICKS OUT.tsv: carries half of all bodies; KIND h sideways, up, down, food, or drive (honest paid
+  full strokes); base 0 is the untouched twin. TREAT=mus limits it to muscular bodies. Read with an_ride.py BASE ARM..., an_did.py BASE ARM,
+  an_drive.py BASE ARM....
+- payoff shift WORLD PROFILE KIND SIZE TICKS OUT.tsv: one single displacement (h, up, cell); an_shift.py BASE ARM....
+- payoff track WORLD PROFILE MODS TICKS none|even|odd OUTPREFIX: follows every body, strokes stopped in even or odd ids; an_mask.py OUTPREFIX.tsv.
+  MODS flips single switches of the profile: none, slip, relief, area, slew, photon=3.5, mut=0.2, ...
+- limits mask2 WORLD PROFILE WARMUP TICKS OUT.tsv: the crossover filter of 5.0; an_mask2.py OUT.tsv.
+- limits reach WORLD OUT.tsv [EVERY]: speed with real muscle and nerve, sinking speed, who could bite; an_reach.py OUT.tsv.
+- limits net WORLD PROFILE base|drive|still TICKS OUT.tsv: distance really covered, against the path swum.
+- census census WORLD OUT.tsv [PROFILE]: the chain of parts and a solo swim score for each body; an_cens.py OUT.tsv (about 5 CPU minutes).
+- census mutants WORLD out/NAME.mut.tsv PARENTS CHILDREN [PROFILE]: what single mutations do; an_mut.py NAME.
+- census ledger WORLD OUTPREFIX TICKS [PROFILE]: births, refusals, deaths, ancestry; with OUTPREFIX out/NAMEL: an_led.py NAME, an_anc.py NAME,
+  an_fit.py NAME CENSUSNAME, an_kin.py NAME.
+- old_engine/: follows a world of 2026-12-08 with the engine of that time (git archive 5019664, set the two paths in its Cargo.toml): old_tree
+  WORLD TICKS OUTPREFIX.

@@ -1,13 +1,13 @@
 # Genesis Engine v2.1 — Live Engineering & Scientific Progress Status
 
-**Snapshot Date:** `2026-12-24` (see section 00; section 0 is `2026-12-23`, sections 1-4 date from `2026-12-17`)  
+**Snapshot Date:** `2026-12-25` (see section 00; section 0 is `2026-12-23`, sections 1-4 date from `2026-12-17`)  
 **Last GitHub Push (`origin/main` prior to this checkpoint):** `cbfe83e` (`2026-11-30 21:47:33 UTC`)  
 **Frozen Gate Spec (`verification/gates.toml` BLAKE3):** `b04c382b83ccf0bbb3de93e2c1bc5d8646718d8b6de6369f88756cb0917e11fc` *(untouched)*  
 **Overall Certification Status:** **IN PROGRESS (`certified: false`)** — Phase A Step 1 deep scientific remediation & performance engineering checkpoint; **not yet Gate 1–5 certified**.
 
 ---
 
-## 00. Update 2026-12-24: week 1
+## 00. Update 2026-12-25
 
 This section supersedes section 0. Owner decisions are in `docs/DECISIONS.md`. No gate is newly passed: Gate 1 passed on the old physics only, Gates 2 to 5 are open.
 
@@ -20,12 +20,13 @@ This section supersedes section 0. Owner decisions are in `docs/DECISIONS.md`. N
 - **First browser view** in `web-client/`: planet, sea bed and single organisms from the live stream, WebGL2, no mock data. Reviewed and corrected once. Seen only in headless Chromium with software rendering.
 
 ### Measured, not solved
-- Nine saved worlds were scored with the honest swim test. None passes Gate 2A (needs `v_ratio > 3` and `taxis_gain > 0`). Best `v_ratio` is 1.99 (seed 20261128); two worlds steer reliably (8 of 8 rotations) but swim at 0.16 and 0.04. The newest world: 0.07, 0 of 8 rotations.
+- Nine saved worlds were scored with the honest swim test. None passes Gate 2A (needs `v_ratio > 3` and `taxis_gain > 0`). Best `v_ratio` among the nine is 1.99 (seed 20261128); two worlds steer reliably (8 of 8 rotations) but swim at 0.16 and 0.04. The newest world: 0.07, 0 of 8 rotations.
+- Older worlds in `scratch/ckpts_step1*` were faster (`v_ratio` 3.4 to 11.9 at 200,000 ticks) but steered away from food in the same test, and grew up with an uptake reward for own strokes that commit c000a4d removed. They are no pass.
 - Energy level 4.5 remains the selected value, also with `v21-r2`.
 
 ### Open
 1. Eruption trial on a mature world, and the first 200,000-tick worlds on `v21-r2`.
-2. Evolution rounds for Gate 2A (at most 4 rounds or 12 days).
+2. Evolution rounds for Gate 2A (at most 4 rounds or 12 days). Why swimming does not evolve, what to try and how to start: `docs/EVOLUTION_BRIEF.md`. First result (`docs/EVOLUTION_ROUNDS.md`): swimmers that already exist fade under `v21-r2`, from 2.5 % to 0.8 % of all bodies in 8,192 ticks.
 3. Most CPU of the 200,000-tick world goes to live bodies with more than 8 nodes, which have no batch solver path.
 4. Some streamed bodies reach up to 2.8 cm below the bed of their cell. Cause not yet known.
 5. Anchored flora is streamed without size or shape, so the browser cannot draw it.

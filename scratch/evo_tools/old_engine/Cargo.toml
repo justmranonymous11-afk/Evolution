@@ -1,0 +1,16 @@
+[package]
+name = "old_tree"
+version = "0.0.0"
+edition = "2021"
+[workspace]
+# Unpack the old engine first: git archive 5019664 | tar -x -C ../tree ; Cargo needs main.rs under src/
+[dependencies]
+sim-world = { path = "../tree/sim-world" }
+sim-life = { path = "../tree/sim-life" }
+anyhow = "1"
+bincode = "1.3"
+zstd = "0.13"
+[profile.release]
+panic = "unwind"
+lto = "thin"
+codegen-units = 16
