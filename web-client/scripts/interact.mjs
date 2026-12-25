@@ -945,12 +945,21 @@ async function lostAnswers() {
   await twice('a note', '/api/notes', before, 1)
   await run('shell.sheetFrame.closeAll()')
 
-  before = await total()
-  await run('app.deselect(); shell.open("watch")')
-  await page.getByRole('button', { name: /Pick one/ }).click()
-  check('lost answer, the opening of a watch: may have been opened', (await sheetSays(['A watch may have been opened.'])).includes('A watch may have been opened.'))
-  await page.getByRole('button', { name: 'Retry' }).click()
-  await page.waitForSelector('.watch[data-phase="watching"], .watch[data-phase="question"]')
+  // A body can die on the way to it. The page then says so and offers another one, and so does this.
+  for (let i = 0; i < 5; i++) {
+    posts.length = 0
+    lost.delete('/api/watches')
+    before = await total()
+    await run('app.deselect(); shell.open("watch")')
+    await page.getByRole('button', { name: /Pick one/ }).click()
+    check('lost answer, the opening of a watch: may have been opened', (await sheetSays(['A watch may have been opened.'])).includes('A watch may have been opened.'))
+    await page.getByRole('button', { name: 'Retry' }).click()
+    await page.waitForSelector('.watch:is([data-phase="watching"], [data-phase="question"], [data-phase="offer"])')
+    if (await page.locator('.watch[data-phase="offer"]').count() === 0) break
+    console.log(`note: ${(await sheetWords()).match(/[^.]*no longer awake[^.]*\./)?.[0].trim() ?? 'back at the offer'} Another watch`)
+    await run('shell.sheetFrame.closeAll()')
+    await wait(500)
+  }
   await twice('the opening of a watch', '/api/watches', before, 1)
   if (await page.locator('.watch[data-phase="watching"]').count()) {
     await drawn(2)
