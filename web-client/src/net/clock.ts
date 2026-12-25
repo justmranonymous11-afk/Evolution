@@ -15,6 +15,8 @@ export class WorldClock {
   heads: WorldHead[] | null = null
   /** Requests in a row without an answer. */
   failures = 0
+  /** Two answers in a row had a higher tick, so the world goes on by itself. */
+  went = false
   private readonly world: number
   private readonly onAnswer: () => void
   private samples: { tick: number; at: number }[] = []
@@ -45,12 +47,17 @@ export class WorldClock {
   record(tick: number, at: number): void {
     const last = this.samples.at(-1)
     if (last && (tick < last.tick || at <= last.at)) this.samples = []
+    else if (last && tick > last.tick) this.went = true
     this.samples.push({ tick, at })
     while (at - this.samples[0].at > WINDOW_MS) this.samples.shift()
   }
 
+  get head(): WorldHead | null {
+    return this.heads?.find((h) => h.id === this.world) ?? null
+  }
+
   get name(): string {
-    return this.heads?.find((h) => h.id === this.world)?.name ?? ''
+    return this.head?.name ?? ''
   }
 
   /** The server has answered and does not have this world. */
@@ -60,6 +67,7 @@ export class WorldClock {
 
   /** Ticks per second, or null while the record is too short. */
   get ticksPerSecond(): number | null {
+    if (this.head?.paused || this.head?.stopped) return 0
     const [first, last] = [this.samples[0], this.samples.at(-1)]
     if (!first || !last || last.at - first.at < LEAST_MS) return null
     return (last.tick - first.tick) / ((last.at - first.at) / 1000)

@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "shots": "node scripts/capture.mjs",
-    "interact": "node scripts/interact.mjs"
+    "interact": "node scripts/interact.mjs",
+    "visit": "node scripts/visit.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

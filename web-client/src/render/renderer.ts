@@ -181,6 +181,8 @@ export class Renderer {
   /** Forget the exposure of the last place, after a cut to another one. */
   cut(): void {
     this.exposure = NaN
+    // Another planet or another tick is drawn with its own fields at once.
+    this.fieldsAt = -Infinity
   }
 
   private resize(pixelRatio: number): Buffers {

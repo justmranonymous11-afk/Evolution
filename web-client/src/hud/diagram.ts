@@ -1,5 +1,5 @@
 /**
- * Flat drawing of a body graph along its two widest directions, for the organism card. Every node
+ * Flat drawing of a body along its two widest directions, for the organism card. Every part
  * is a pie of its own tissue fractions, in the colours of the legend below it.
  */
 import { cssColor, TISSUE_COLORS } from '../render/palette'
@@ -94,6 +94,6 @@ export function bodyDiagram(c: Creature, pigment: string, width: number, height:
   })
   const nodes = flat.map((p, i) =>
     pie(c.tissue.subarray(TISSUE_COUNT * i, TISSUE_COUNT * (i + 1)), colors, x(p.x), y(p.y), k * p.r))
-  return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Body graph with ${n} nodes, each with its tissue fractions">`
+  return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Drawing of a body of ${n} ${n === 1 ? 'part' : 'parts'}, each with its shares of tissue">`
     + `<g class="limbs">${limbs.join('')}</g><g class="nodes">${nodes.join('')}</g></svg>`
 }

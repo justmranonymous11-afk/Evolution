@@ -9,7 +9,8 @@ export interface ControlHost {
   click: (x: number, y: number) => void
   hover: (x: number, y: number) => void
   leave: () => void
-  escape: () => void
+  /** A guided move takes the first sign of a hand for itself; then nothing else happens. */
+  taken: () => boolean
   /** Something moved: draw again. */
   wake: () => void
 }
@@ -53,6 +54,7 @@ export function attachControls(canvas: HTMLCanvasElement, host: ControlHost): vo
 
   canvas.addEventListener('contextmenu', (e) => e.preventDefault())
   canvas.addEventListener('pointerdown', (e) => {
+    if (host.taken()) return
     canvas.setPointerCapture(e.pointerId)
     pointers.set(e.pointerId, at(e))
     if (pointers.size === 1) {
@@ -96,6 +98,7 @@ export function attachControls(canvas: HTMLCanvasElement, host: ControlHost): vo
 
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault()
+    if (host.taken()) return
     const nav = host.navigator()
     if (!nav) return
     const lines = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 24 : e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 400 : 1
@@ -118,7 +121,6 @@ export function attachControls(canvas: HTMLCanvasElement, host: ControlHost): vo
       case 'ArrowDown': e.shiftKey ? nav.orbit(0, -0.08) : nav.pan(0, -step, h); break
       case '+': case '=': nav.zoom(0.8, null); break
       case '-': case '_': nav.zoom(1.25, null); break
-      case 'Escape': host.escape(); break
       default: return
     }
     e.preventDefault()

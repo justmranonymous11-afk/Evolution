@@ -90,18 +90,25 @@ export function screenRay(p: Pose, shift: [number, number], x: number, y: number
 export const metresPerPixel = (distance: number, heightPx: number): number =>
   (2 * distance * TAN_HALF_FOV) / heightPx
 
-const wrap = (a: number): number => a - 2 * Math.PI * Math.round(a / (2 * Math.PI))
+export const wrap = (a: number): number => a - 2 * Math.PI * Math.round(a / (2 * Math.PI))
 const ease = (t: number): number => t * t * t * (t * (t * 6 - 15) + 10)
 
+/** A way of the camera from where it is to `to`, whose focus may move while it is under way. */
+export interface Way {
+  readonly durationMs: number
+  to: View
+  at(elapsedMs: number): View
+}
+
 /** A smooth path between two views that pulls back when the target is far across the surface. */
-export class Flight {
+export class Flight implements Way {
   readonly from: View
-  readonly to: View
+  to: View
   readonly durationMs: number
   private readonly hop: number
   private readonly radiusM: number
 
-  constructor(from: View, to: View, radiusM: number, speed = 1) {
+  constructor(from: View, to: View, radiusM: number, durationMs?: number) {
     this.from = from
     this.to = to
     this.radiusM = radiusM
@@ -109,7 +116,7 @@ export class Flight {
     const zoom = Math.abs(Math.log(to.distance / from.distance))
     const reach = Math.max(from.distance, to.distance)
     this.hop = Math.max(0, Math.log((0.9 * across) / reach))
-    this.durationMs = clamp(900 + 420 * zoom + 700 * Math.log1p(across / reach) + 350 * this.hop, 900, 6500) / speed
+    this.durationMs = durationMs ?? clamp(900 + 420 * zoom + 700 * Math.log1p(across / reach) + 350 * this.hop, 900, 6500)
   }
 
   at(elapsedMs: number): View {

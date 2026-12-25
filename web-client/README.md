@@ -14,17 +14,53 @@ GENESIS_SERVER=http://127.0.0.1:8790 npm run dev     # another server
 
 `npm run build` writes `dist/`. `npm run preview` serves it on port 4173 with the same proxy; a
 world-server with `--static-dir web-client/dist` serves it itself.
-Page options: `?world=0`, `pixels=1` (fixed pixel ratio), `texture=0` (streamed fields only), `hud=0`.
+Page options: `?world=0`, `opening=1` (the first minute again) or `opening=0` (never), `pixels=1`
+(fixed pixel ratio), `texture=0` (streamed fields only), `hud=0` (the picture and its scale bar).
 
-Drag to move, wheel or pinch to zoom towards the place under the hand, right-drag or shift-arrows to orbit, click a place or an
-organism to fly there, Escape to let go. The list of places folds near organisms and opens with its
-heading. The first view is turned to the day side with the most coast and life, a glint on the sea
-and the fewest peaks before the eye, so north need not be up.
+## The first minute
 
-The panel describes the picture, not the socket: "Tick" is the tick that is drawn, the speed is the
-server's own (`/api/health`), and "Live" gives way to "Behind by N ticks" once the picture is more
-than five seconds late. "Population" is a count over all organisms, repeated every four minutes; the
-line below it gives the tick of that count.
+A browser that has not been here before sees the edge of night, a sentence every six seconds, and one
+button. The button starts a single move of 14 seconds to a living body: even in the logarithm of the
+distance, horizon in view, through the surface of the sea, with nothing on the page but the scale
+bar. Any key, click or turn of the wheel ends the move at its end point. Beside the body the page says
+which one it is, then hands over: first the three acts, then everything else. With reduced motion the
+move is five stills of 1.6 seconds. When the body dies while a person is with it, the page says so and
+offers "Go to another one": the next body by the same rule.
+
+Every sentence has a source (`src/app/words.ts`, `src/app/opening.ts`). When the source has not
+answered at the time of the sentence, the sentence is left out, and nothing takes its place. A server
+without `/api/status`, `/api/looks` or `/api/line` therefore gives a shorter minute, not a wrong one.
+Browsers driven by a program skip it unless `opening=1` is given; so does a prepared world.
+
+Which body: the liveliest patch of sunlit, shallow bed, and there the body with the most parts, among equals the
+last one born (`src/app/why.ts`). "Why this one?" says so on the page, and how many parts a typical body has.
+A body that dies on the way is replaced by the next one of the same rule and the move bends there.
+
+## The page
+
+Drag to move, wheel or pinch to zoom towards the place under the hand, right-drag or shift-arrows to
+orbit, click a place or an organism to fly there, Escape to let go. The first view is turned to the day
+side with the most coast and life, a glint on the sea and the fewest peaks before the eye, so north need
+not be up. Among bodies everything but the scale bar, the link line and
+the narration fades six seconds after the last touch of the mouse; it does not while the keyboard is in
+use. `?` lists the keys (single letters can be switched off there) and holds the two switches of the
+picture, "Fine texture" and "Lamp". `d` describes the picture in words, also to a screen reader.
+
+The link line describes the picture, not the socket: "Live, 13 ticks/s" while the picture is close
+to the world, "Picture is 138 ticks old" when it is not. The speed is the server's own (`/api/health`).
+
+The card follows its body. When the body dies or rests, the card stays, says so with the cause and the
+tick, and the picture stays where the body was last seen.
+
+"Watch this place at natural speed" plays back the frames this page has received of the place in
+view, 32 ticks a second, one tick being 1/32 of a second of the world. It is offered only when the world runs at another
+speed and enough was received, and the picture is marked as a recording while it plays. Nothing is
+invented between two frames beyond the straight line between them.
+
+A prepared world has an amber frame and a sentence that says what a person did to it.
+
+Sheets come from the table `src/sheets/index.ts`. A sheet that is not in the table has no button, no key
+and no line in the help.
 
 ## Check
 
@@ -33,6 +69,7 @@ npm run typecheck
 npm test
 npm run shots -- --url http://127.0.0.1:8080 --out <folder>
 npm run interact -- --url http://127.0.0.1:8080 --out <folder>
+npm run visit -- --url http://127.0.0.1:8080 --out <folder> [--examples]
 ```
 
 `shots` needs a served page, a world-server and a globally installed playwright. It takes eight
@@ -40,11 +77,21 @@ npm run interact -- --url http://127.0.0.1:8080 --out <folder>
 on any console, page, request or shader error, and when the organism it selected is not in the picture. It prints, but does not fail on, the software rasteriser's note that
 reading a picture back stalls it. A close-up takes one to two minutes on a busy machine.
 
-`interact` needs the same. It works the page with a real mouse, keyboard and touch: drag, wheel and
-pinch from the planet to the sea bed with the hand held still, click on an organism, Escape, click on a
-place and on land, the lamp and texture buttons and `texture=0`. An organism that dies while it is
-selected is noted and is no failure. With `--out` it also saves a flight from the planet to a sea bed as eight pictures
-and fails on an empty one, one that is mostly white, or a step backwards.
+`interact` needs the same. It holds the clock of the page and goes through the first minute: every
+sentence at its time, none without its source, one move of 14 seconds, the scale bar in every frame, a
+key that ends the move, five stills with reduced motion, and a world in which nobody is awake. Then it
+works the page with a real mouse and with touch (drag, wheel and pinch from the planet to the sea bed with
+the hand held still, click on an organism, on a place and on land, the switches) and with the keyboard
+alone (every control has a name, a ring and 24 px, focus goes into a sheet and comes back), and looks for
+blocks that cover each other at 1280x720, 1920x1080, 3840x2160 and with text at 200 %.
+`--parts opening,keys` runs some of it, `--plain` spares a slow machine the fine texture, `--out` leaves
+pictures. Some parts answer addresses from `test/fixtures`; they test the page and show no world.
+
+`visit` makes one whole visit with mouse and keyboard, as a person who has never been here: the first minute,
+the way down, the card, the line, a watch, keeping, the question, the log, how a number was measured, and
+coming back a day later. It prints every sentence it reads and leaves numbered pictures and `list.txt`. Nothing is intercepted,
+so with a server that lacks an address it shows what the page does then. With `--examples` such addresses
+are answered from `test/`; the pictures then carry a stamp, and `list.txt` names the addresses under each.
 
 ## Layout
 
@@ -55,9 +102,10 @@ and fails on an empty one, one that is mostly white, or a step backwards.
 | `src/net` | streams, HTTP API, census of populated cells |
 | `src/geo` | the simulation's icosphere, interpolated surface, vectors |
 | `src/mesh` | body hulls, built in workers |
-| `src/camera` | view maths, navigator, scale bar |
+| `src/camera` | view maths, navigator, the way down, scale bar |
 | `src/render` | WebGL2 passes and shaders |
-| `src/hud`, `src/app` | panels, controls, framing, the page itself |
+| `src/hud`, `src/app` | card, lists, sheets' frame, controls, framing, the first minute, the page itself |
+| `src/sheets`, `src/draw` | the sheets and their drawings |
 
 ## What is streamed and what is illustrative
 
@@ -100,7 +148,7 @@ Computed from those:
 - Whitecaps cover the share of the sea that Monahan's formula gives for the streamed wind.
 
 Streamed but not drawn: **anchored flora**. The stream gives an anchor, sway and local flow for each,
-but no size or shape, so there is nothing true to draw. The panel gives their number, and their
+but no size or shape, so there is nothing true to draw. Their
 carbon is part of the streamed biomass of their cell. A few channels no view uses yet (plates,
 rivers, ash, humidity, props) are decoded and left aside.
 
@@ -137,7 +185,7 @@ Illustrative, there to give scale and depth, and not simulated:
 - exposure, underwater white balance, the contrast of the picture from orbit, focus blur and the
   optional observer lamp
 
-The "Fine texture" button or `texture=0` turns off the first nine; what is left of the ground, sea and
+The "Fine texture" switch or `texture=0` turns off the first nine; what is left of the ground, sea and
 clouds is then only streamed values, smoothed between cells.
 
 Two cut-aways help the eye on the way down and have no effect on other views: clouds open while the

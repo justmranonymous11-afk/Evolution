@@ -26,7 +26,7 @@ function stage() {
   const groundAt = (x: number, y: number): V3 | null => pickGround({ view: nav.view, radiusM: 80, width, height }, terrain.ground, x, y)
   const clicks: [number, number][] = []
   attachControls(canvas as unknown as HTMLCanvasElement, {
-    navigator: () => nav, groundAt, click: (x, y) => clicks.push([x, y]), hover: () => {}, leave: () => {}, escape: () => {}, wake: () => {},
+    navigator: () => nav, groundAt, click: (x, y) => clicks.push([x, y]), hover: () => {}, leave: () => {}, taken: () => false, wake: () => {},
   })
   const send = (type: string, more: object): void => { canvas.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), { button: 0, ...more })) }
   const seen = (at: V3): [number, number] => {

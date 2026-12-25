@@ -531,7 +531,7 @@ export const FIGURE_KEYS = [
   'temperature', 'sea_level', 'largest_family_share', 'families_left', 'survivors',
   'layer_age', 'layer_thickness', 'carbon_isotope', 'iridium', 'fossils',
   'eye_light', 'sound_level', 'prediction_error',
-  'watch_own_distance', 'watch_water_distance', 'watch_counts', 'watch_limit',
+  'watch_own_distance', 'watch_water_distance', 'watch_rise', 'watch_counts', 'watch_limit',
   'speed_over_drift', 'steering_gain', 'positive_trials', 'bodies_tested', 'group_rule',
   'prediction_change', 'twin_range', 'twin_odds',
 ] as const

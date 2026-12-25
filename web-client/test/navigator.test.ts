@@ -42,6 +42,62 @@ describe('navigator', () => {
     expect(v.heading).toBeCloseTo(-1.1, 6)
   })
 
+  const far: View = { dir: unit([-0.8, 0.1, 0.2]), height: BED + 0.03, distance: 0.2, heading: -1.1, tilt: 1.3, shift: [0.1, 0] }
+
+  it('says how a flight ended', async () => {
+    const n = nav()
+    n.update(0)
+    const whole = n.flyTo(far, 0)
+    settle(n, 0)
+    await expect(whole).resolves.toBe('arrived')
+    const broken = n.flyTo(start, 20_000)
+    n.update(20_300)
+    n.zoom(1.2, null)
+    await expect(broken).resolves.toBe('interrupted')
+    const other = n.flyTo(start, 40_000)
+    const next = n.flyTo(far, 40_100)
+    await expect(other).resolves.toBe('interrupted')
+    settle(n, 40_100)
+    await expect(next).resolves.toBe('arrived')
+  })
+
+  it('ends a flight at its end point when asked to', async () => {
+    const n = nav()
+    n.update(0)
+    const landing = n.flyTo(far, 0)
+    n.update(100)
+    n.finish()
+    await expect(landing).resolves.toBe('arrived')
+    const v = n.update(116)
+    expect(v.distance).toBeCloseTo(0.2, 9)
+    expect(dot(v.dir, far.dir)).toBeCloseTo(1, 12)
+    expect(n.moving).toBe(false)
+  })
+
+  it('lets a flight end at another place at the same time', async () => {
+    const n = nav()
+    n.update(0)
+    const landing = n.flyTo(far, 0)
+    const before = n.update(200)
+    const other: View = { ...far, dir: unit([-0.79, 0.14, 0.2]), distance: 0.3 }
+    n.redirect(other, 200, null)
+    expect(n.update(201).distance / before.distance).toBeCloseTo(1, 1)
+    const v = settle(n, 217)
+    await expect(landing).resolves.toBe('arrived')
+    expect(dot(v.dir, other.dir)).toBeCloseTo(1, 12)
+    expect(v.distance).toBeCloseTo(0.3, 9)
+  })
+
+  it('turns with the sky about the axis of the planet', () => {
+    const n = nav({ distance: 150 })
+    n.update(0)
+    n.turnWest(0.1)
+    const v = settle(n, 16)
+    expect(v.dir[2]).toBeCloseTo(start.dir[2], 9)
+    expect(Math.atan2(v.dir[1], v.dir[0]) - Math.atan2(start.dir[1], start.dir[0])).toBeCloseTo(0.1, 6)
+    expect(v.heading).toBeCloseTo(0.7, 9)
+  })
+
   it('moves the ground with the pointer', () => {
     const n = nav({ tilt: 0, heading: 0 })
     n.update(0)
@@ -173,6 +229,33 @@ describe('navigator', () => {
       move()
       expect(n.grip).toBe(null)
     }
+  })
+
+  it('comes down on the bed, whatever lay under the middle of the planet', () => {
+    const there = unit([0.5, -0.5, 0.4])
+    for (const under of [3, -9]) {
+      // Land or deep water where the zoom begins, a bed six metres down where it ends.
+      const hilly: Terrain = { ...terrain, ground: (d) => dot(d, start.dir) > 0.999 ? under : BED }
+      const n = new Navigator(hilly, { ...start, distance: 340, tilt: 0, height: 0 })
+      n.update(0)
+      let now = 0
+      while (n.view.distance > 0.8) {
+        n.zoom(0.5, { at: there, x: width / 2, y: height / 2, width, height })
+        for (let i = 0; i < 100; i++) n.update((now += 16))
+      }
+      expect(dot(n.view.dir, there)).toBeGreaterThan(0.9999)
+      expect(n.view.height - BED, `from ${under} m`).toBeCloseTo(0, 2)
+      expect(n.view.tilt).toBeCloseTo(naturalTilt(n.view.distance), 2)
+    }
+  })
+
+  it('stays at the height of a body in open water when it lets go of it', () => {
+    const n = nav()
+    n.update(0)
+    n.follow(() => scale(start.dir, 80 + BED + 1.5))
+    settle(n, 16)
+    n.release()
+    expect(settle(n, 20_000).height).toBeCloseTo(BED + 1.5, 3)
   })
 
   it('follows a moving body until the hand takes over or it is gone', () => {

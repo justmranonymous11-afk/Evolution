@@ -1,13 +1,37 @@
+@font-face {
+  font-family: Inter; font-weight: 100 900; font-display: swap; src: url("/fonts/inter.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Source Serif 4"; font-weight: 200 900; font-display: swap; src: url("/fonts/source-serif-4.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Source Serif 4"; font-weight: 200 900; font-style: italic; font-display: swap; src: url("/fonts/source-serif-4-italic.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* Tokens. test/contrast.test.ts reads them from here. */
 :root {
   --ink: #04080b;
+  --panel: #0a1216;
   --text: #edf3f4;
-  --quiet: rgb(224 235 239 / 0.76);
-  --faint: rgb(219 232 236 / 0.20);
-  --mark: #ffd58a;
+  --quiet: #b4c2c7;
+  --person: #ffd58a;
+  --fault: #ff8b7a;
   --live: #8fe3b4;
+  --rule: #7d8f96;
+  --chart: #4a9be0;
+  --chart-person: #c98f2b;
+  --line: rgb(125 143 150 / 0.35);
+  --sheet: rgb(10 18 22 / 0.94);
+  --shade: rgb(4 8 11 / 0.75);
   --edge: clamp(16px, 2vw, 32px);
-  font-family: Inter, "Segoe UI Variable Text", "Segoe UI", "SF Pro Text", system-ui, "Helvetica Neue", Arial, sans-serif;
-  font-size: 13px;
+  --sans: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, "Helvetica Neue", Arial, sans-serif;
+  --serif: "Source Serif 4", "Iowan Old Style", Georgia, "Times New Roman", serif;
+  font-family: var(--sans);
+  /* In rem and em, so that it follows the text size a person has set. */
+  font-size: clamp(0.8125rem, 0.55vw + 0.375rem, 1.375rem);
   line-height: 1.45;
   font-feature-settings: "tnum", "cv11", "ss03";
   color: var(--text);
@@ -17,140 +41,266 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
 [hidden] { display: none !important; }
 html, body { height: 100%; overflow: hidden; }
-button, input { font: inherit; color: inherit; }
-button { background: none; border: 0; cursor: pointer; }
-:focus-visible { outline: 1.5px solid var(--mark); outline-offset: 3px; border-radius: 2px; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { background: none; border: 0; cursor: pointer; text-align: inherit; }
 ul { list-style: none; }
+:focus-visible { outline: 2px solid var(--person); outline-offset: 3px; border-radius: 4px; }
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-#scene { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+/* --- picture --- */
+#scene, #beside { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+#scene { cursor: grab; touch-action: none; transition: opacity 1200ms ease-out; }
 #scene:active { cursor: grabbing; }
 #scene:focus-visible { outline: none; }
+/* The focus on the picture: four corners. A whole frame would look like that of a stored or a prepared world. */
+#stage:has(#scene:focus-visible)::after {
+  --mark: linear-gradient(var(--person) 0 0);
+  content: ""; position: fixed; inset: 0.75rem; pointer-events: none; background:
+    var(--mark) 0 0 / 1.75rem 2px, var(--mark) 0 0 / 2px 1.75rem, var(--mark) 100% 0 / 1.75rem 2px, var(--mark) 100% 0 / 2px 1.75rem,
+    var(--mark) 0 100% / 1.75rem 2px, var(--mark) 0 100% / 2px 1.75rem, var(--mark) 100% 100% / 1.75rem 2px, var(--mark) 100% 100% / 2px 1.75rem;
+  background-repeat: no-repeat;
+}
+/* On the way down every key does the same, so there is no focus to show. */
+.descent #stage::after { visibility: hidden; }
+.before #scene { opacity: 0; }
+#beside { pointer-events: none; }
 #marks { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-#marks circle { fill: none; stroke: var(--mark); stroke-width: 1.25; opacity: 0.9; }
+#marks circle { fill: none; stroke: var(--person); stroke-width: 1.25; opacity: 0.9; }
+/* The bodies as buttons: the picture takes the mouse, these take the keyboard. */
+#bodies { position: fixed; inset: 0; overflow: hidden; pointer-events: none; }
+#bodies button { position: absolute; top: 0; left: 0; border-radius: 50%; }
+#bodies button:focus-visible { outline-offset: 2px; border-radius: 50%; }
 
-#hud {
-  position: fixed; inset: 0; pointer-events: none;
-  text-shadow: 0 0 2px rgb(0 0 0 / 0.55), 0 1px 10px rgb(0 0 0 / 0.55);
-}
-#hud button, #hud input, #card { pointer-events: auto; }
-/* Shade behind the text only, so the picture keeps its own light. */
-#hud::before {
-  content: ""; position: absolute; inset: 0; z-index: -1;
-  background:
-    linear-gradient(to right, rgb(2 6 9 / 0.62), rgb(2 6 9 / 0.44) 200px, transparent 340px),
-    linear-gradient(to top, rgb(2 6 9 / 0.55), transparent 130px);
-}
-/* Among organisms the list is folded, so only the corner needs shade. */
-#hud.near::before {
-  background:
-    radial-gradient(ellipse 400px 300px at 0 0, rgb(2 6 9 / 0.66), rgb(2 6 9 / 0.40) 55%, transparent),
-    linear-gradient(to top, rgb(2 6 9 / 0.55), transparent 130px);
-}
-.bare #hud, .bare #marks { display: none; }
+/* --- the interface around it --- */
+#hud { position: fixed; inset: 0; pointer-events: none; }
+#hud button, #hud input, #card, #sheets > * { pointer-events: auto; }
+/* What comes back can take the focus at once; what goes is hidden when it has faded. */
+.fades { transition: opacity 160ms ease-out, visibility 0s; }
+/* What stands on the bare picture brings its own shade. */
+.masthead, #rooms, .scale, .zoom { text-shadow: 0 0 3px rgb(4 8 11 / 0.9), 0 0 12px rgb(4 8 11 / 0.75); }
 
-.masthead { position: absolute; top: var(--edge); left: var(--edge); width: 216px; }
-h1 { font-size: 15px; font-weight: 600; letter-spacing: -0.005em; }
-h2 { font-size: 12px; font-weight: 500; color: var(--quiet); }
+.before #hud, .bare .fades, .hidden .fades, .opening .fades, .acts-only .fades:not(#acts) { opacity: 0; visibility: hidden; transition: opacity 160ms ease-out, visibility 0s 160ms; }
+.acts-only #acts { transition: opacity 900ms ease-out, visibility 0s; }
+.away .fades, .away #hover { opacity: 0; visibility: hidden; transition: opacity 400ms ease-out, visibility 0s 400ms; }
+/* During a watch no reading may tell what the eye did not see. */
+.numbers-off #world-readings, .numbers-off #places, .numbers-off #card, .numbers-off #hover, .numbers-off #natural { opacity: 0; visibility: hidden; }
+/* The link line speaks up only when something is wrong while the interface is away. */
+.opening .link, .acts-only .link, .bare .link, .hidden .link { visibility: hidden; }
+.opening .link[data-link="fault"], .hidden .link[data-link="fault"] { visibility: visible; }
+.bare #narration, .bare #offers, .bare #marks { display: none; }
 
-.link { display: flex; align-items: baseline; gap: 7px; margin-top: 2px; color: var(--quiet); }
-.lamp { width: 7px; height: 7px; border-radius: 50%; background: var(--mark); flex: none; transform: translateY(-1px); }
+.masthead { position: absolute; top: var(--edge); left: var(--edge); width: 15rem; }
+.masthead::before {
+  content: ""; position: absolute; z-index: -1; inset: calc(-1 * var(--edge)); right: -11rem; bottom: -7rem;
+  /* It ends within its box, so it has no edge. */
+  background: radial-gradient(farthest-side ellipse at 0 0, var(--shade), rgb(4 8 11 / 0.62) 45%, rgb(4 8 11 / 0.26) 74%, transparent);
+  pointer-events: none;
+  transition: opacity 160ms ease-out;
+}
+.opening .masthead::before, .acts-only .masthead::before, .bare .masthead::before, .hidden .masthead::before { opacity: 0; }
+.away .masthead::before { opacity: 0; transition-duration: 400ms; }
+h1 { font-size: 1.25rem; font-weight: 600; letter-spacing: -0.01em; line-height: 1.3; }
+.link { display: flex; align-items: baseline; gap: 0.5rem; margin-top: 0.15rem; color: var(--quiet); }
+.link .lamp { flex: none; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--quiet); }
 [data-link="live"] .lamp { background: var(--live); }
-[data-link="waiting"] .lamp { background: var(--mark); }
-[data-link="lost"] .lamp, [data-link="refused"] .lamp { background: #ff8b7a; }
+[data-link="fault"] .lamp { background: var(--fault); }
+[data-link="fault"] { color: var(--text); }
 
-.readings > div { display: flex; justify-content: space-between; gap: 14px; }
+.readings > div { display: grid; grid-template-columns: auto 1fr; column-gap: 1rem; align-items: baseline; }
 .readings dt { color: var(--quiet); }
-.readings dd { text-align: right; white-space: nowrap; }
-.masthead .readings { margin-top: 16px; }
+.readings dd { text-align: right; }
+.readings dd.under { grid-column: 1 / -1; text-align: left; color: var(--quiet); font-size: 0.85rem; }
+.masthead .readings { margin-top: 1rem; width: 13rem; }
+/* Numbers in a column: a short one still takes a click of 24 px. */
+.readings [data-figure] { min-width: 24px; min-height: 24px; text-align: right; }
 
-#places { margin-top: 24px; }
-#fold-places { display: flex; align-items: center; gap: 7px; }
-#fold-places::before { content: ""; border: 4px solid transparent; border-left: 5px solid var(--quiet); border-right: 0; transition: transform 0.2s; }
+#places { margin-top: 1rem; }
+#fold-places { display: flex; align-items: center; gap: 0.5rem; min-height: 2rem; font-weight: 500; }
+#fold-places::before { content: ""; border: 0.3rem solid transparent; border-left: 0.4rem solid var(--quiet); border-right: 0; transition: transform 160ms; }
 #fold-places[aria-expanded="true"]::before { transform: rotate(90deg); }
-#fold-places:hover { color: var(--text); }
-#place-list { margin-top: 4px; border-top: 1px solid var(--faint); max-height: 60vh; overflow: hidden; transition: max-height 0.3s, opacity 0.2s, visibility 0.3s; }
-#place-list.folded { max-height: 0; opacity: 0; visibility: hidden; }
-#place-list button { display: grid; width: 100%; text-align: left; padding: 6px 0; border-bottom: 1px solid var(--faint); }
+#place-list { max-height: calc(100vh - 25rem); min-height: 6rem; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--rule) transparent; }
+#place-list h2 { margin-top: 0.75rem; font-size: 0.85rem; font-weight: 500; color: var(--quiet); }
+#place-list button { display: grid; width: 100%; padding: 0.35rem 0; border-top: 1px solid var(--line); }
 #place-list b { font-weight: 500; }
-#place-list span { color: var(--quiet); font-size: 12px; }
-#place-list button:hover b { color: var(--mark); }
-@media (max-height: 640px) { #places { display: none; } }
+#place-list span { color: var(--quiet); font-size: 0.85rem; }
+#place-list button:hover b { color: var(--person); }
+#place-list [aria-disabled="true"] { cursor: default; }
+#place-list [aria-disabled="true"] b, #place-list [aria-disabled="true"]:hover b { color: var(--quiet); font-weight: 400; }
+
+#rooms { position: absolute; top: calc(var(--edge) - 0.4rem); right: calc(var(--edge) - 0.7rem); display: flex; gap: 0.25rem; z-index: 3; }
+#rooms button { min-width: 2rem; min-height: 2rem; padding: 0 0.7rem; border-bottom: 1px solid transparent; }
+#rooms button:hover { border-bottom-color: var(--rule); }
+#rooms [aria-current] { border-bottom-color: var(--text); font-weight: 500; }
 
 .base {
   position: absolute; left: var(--edge); right: var(--edge); bottom: var(--edge);
-  display: grid; grid-template-columns: 216px 190px minmax(200px, 1fr) auto; gap: 36px; align-items: end;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 1.5rem; align-items: end;
 }
-.scale { display: grid; gap: 5px; }
-#scale-label { font-size: 15px; font-weight: 500; }
-#scale-bar { height: 6px; border: 1.5px solid var(--text); border-top: 0; box-shadow: 0 1px 5px rgb(0 0 0 / 0.5); }
+.scale { display: grid; gap: 0.5rem; justify-items: start; }
+#scale { display: grid; gap: 0.25rem; }
+#scale-label { font-size: 1.25rem; font-weight: 500; }
+#scale-bar { height: 0.5rem; border: 2px solid var(--text); border-top: 0; filter: drop-shadow(0 0 3px rgb(4 8 11 / 0.9)); }
+#natural { min-height: 2rem; padding: 0.25rem 0.75rem; border: 1px solid var(--rule); border-radius: 4px; background: var(--shade); text-shadow: none; }
+#natural:hover { border-color: var(--text); }
 
-.zoom { position: relative; max-width: 460px; justify-self: end; width: 100%; }
-.zoom-marks { position: relative; height: 24px; margin: 0 6px; font-size: 12px; color: var(--quiet); }
-.zoom-marks span { position: absolute; bottom: 7px; transform: translateX(-50%); white-space: nowrap; }
-.zoom-marks span::after { content: ""; position: absolute; left: 50%; bottom: -6px; height: 5px; width: 1px; background: var(--quiet); }
-#zoom { -webkit-appearance: none; appearance: none; display: block; width: 100%; height: 14px; background: none; cursor: pointer; }
-#zoom::-webkit-slider-runnable-track { height: 1.5px; background: var(--quiet); }
-#zoom::-moz-range-track { height: 1.5px; background: var(--quiet); }
-#zoom::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; margin-top: -5.5px; border-radius: 50%; background: var(--text); box-shadow: 0 0 0 3px rgb(4 8 11 / 0.55); }
-#zoom::-moz-range-thumb { width: 12px; height: 12px; border: 0; border-radius: 50%; background: var(--text); box-shadow: 0 0 0 3px rgb(4 8 11 / 0.55); }
-
-.switches { display: flex; gap: 6px; }
-.switches button { padding: 4px 10px; border: 1px solid var(--faint); border-radius: 3px; color: var(--quiet); background: rgb(4 8 11 / 0.35); }
-.switches button[aria-pressed="true"] { color: var(--text); border-color: var(--quiet); }
-.switches button:hover { border-color: var(--text); }
-
-#card {
-  position: absolute; top: var(--edge); right: var(--edge); width: 308px; max-height: calc(100% - 2 * var(--edge) - 74px);
-  overflow: auto; padding: 14px 16px 12px; border-radius: 4px; text-shadow: none;
-  background: rgb(6 12 16 / 0.80); border: 1px solid rgb(219 232 236 / 0.14); backdrop-filter: blur(14px);
-  scrollbar-width: thin; scrollbar-color: var(--faint) transparent;
+.middle { display: grid; justify-items: center; gap: 1rem; }
+#narration { max-width: 92vw; opacity: 0; transition: opacity 250ms ease-in; }
+#narration.shown { opacity: 1; transition: opacity 400ms ease-out; }
+#sentence {
+  /* The longest sentences of the plan have 90 characters; this keeps them on two lines. */
+  position: relative; isolation: isolate; max-width: 47ch; padding: 0.3em 1.1em; text-align: center; text-wrap: balance;
+  font-family: var(--serif); font-size: clamp(1.55rem, 1.9vw, 2.6rem); line-height: 1.3;
 }
-#card .title { display: flex; justify-content: space-between; align-items: center; }
-#card h2 { font-size: 15px; font-weight: 600; color: var(--text); }
-.close { font-size: 20px; line-height: 1; width: 26px; height: 26px; margin-right: -7px; color: var(--quiet); }
-.close:hover { color: var(--text); }
-#card figure { margin: 8px 0 6px; }
+/* A soft shade: full behind every letter, without an edge. */
+#sentence::before { content: ""; position: absolute; inset: -0.35em 0.2em; z-index: -1; border-radius: 1.6em; background: var(--shade); filter: blur(0.75em); }
+#sentence:empty { visibility: hidden; }
+#offers { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.5rem 1.25rem; }
+#offers:empty { display: none; }
+/* What the opening offers is about the bare picture; the card and the sheets have the same acts. */
+#hud:is(.sheeted, .banded, :has(#card:not([hidden]))) #offers { visibility: hidden; }
+.main, #acts button {
+  min-height: 2.6rem; padding: 0.4rem 1.5rem; border: 1px solid var(--rule); border-radius: 4px; background: var(--sheet); font-weight: 500;
+}
+.main { border-color: var(--text); font-size: 1.25rem; }
+.main:hover, #acts button:hover { border-color: var(--person); }
+.plain { min-height: 2rem; padding: 0.2rem 0.35rem; text-decoration: underline 1px var(--rule); text-underline-offset: 0.25em; }
+.plain:hover { text-decoration-color: var(--text); }
+#offers .plain { background: var(--shade); border-radius: 4px; padding: 0.2rem 0.75rem; }
+#acts { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.75rem; }
+#acts button { min-width: 9rem; padding: 0.4rem 1.25rem; text-align: center; line-height: 1.3; }
+#acts .does { display: block; font-size: 0.85rem; font-weight: 400; color: var(--quiet); }
+#acts button[aria-disabled="true"] { cursor: default; color: var(--quiet); border-style: dashed; }
+#acts[data-why]:not([data-why=""])::after { content: attr(data-why); flex-basis: 100%; text-align: center; font-size: 0.85rem; color: var(--quiet); text-shadow: 0 0 4px var(--ink); }
+
+.zoom { position: relative; width: 100%; max-width: 26rem; justify-self: end; }
+.zoom-marks { position: relative; height: 1.6rem; margin: 0 0.5rem; font-size: 0.85rem; color: var(--quiet); }
+.zoom-marks span { position: absolute; bottom: 0.4rem; transform: translateX(-50%); white-space: nowrap; }
+.zoom-marks span::after { content: ""; position: absolute; left: 50%; bottom: -0.35rem; height: 0.3rem; width: 1px; background: var(--rule); }
+#zoom { -webkit-appearance: none; appearance: none; display: block; width: 100%; height: max(24px, 1.6rem); background: none; cursor: pointer; }
+#zoom::-webkit-slider-runnable-track { height: 2px; background: var(--rule); }
+#zoom::-moz-range-track { height: 2px; background: var(--rule); }
+#zoom::-webkit-slider-thumb { -webkit-appearance: none; width: 1rem; height: 1rem; margin-top: calc(1px - 0.5rem); border-radius: 50%; background: var(--text); border: 2px solid var(--ink); }
+#zoom::-moz-range-thumb { width: 1rem; height: 1rem; border: 2px solid var(--ink); border-radius: 50%; background: var(--text); }
+
+/* --- card and sheets --- */
+#card, #sheets .sheet {
+  position: absolute; top: calc(var(--edge) + 2.4rem); right: var(--edge); overflow: auto;
+  max-height: calc(100% - 2 * var(--edge) - 2.4rem - 6.4rem); padding: 1.5rem; border: 1px solid var(--line); border-radius: 4px;
+  background: var(--sheet); scrollbar-width: thin; scrollbar-color: var(--rule) transparent; animation: come 180ms ease-out;
+}
+@keyframes come { from { opacity: 0; transform: translateX(16px); } }
+#card { --under: 1rem; width: 24rem; padding: 1rem 1.25rem var(--under); }
+.sheeted #card { visibility: hidden; }
+/* The frame of a sheet is the page's own: what a sheet brings along does not move it. */
+#sheets .sheet { width: 32rem; max-height: calc(100% - 2 * var(--edge) - 2.4rem); z-index: 2; }
+#sheets .sheet-46 { width: 46rem; }
+/* A line is long, so its sheet takes all of the height. */
+#sheets .sheet:has(.line-thread) { height: 100%; }
+#sheets .sheet-band { left: var(--edge); width: auto; top: auto; bottom: var(--edge); height: 8rem; padding: 0.75rem 1.25rem; animation-name: rise; }
+@keyframes rise { from { opacity: 0; transform: translateY(16px); } }
+/* What a sheet would cover goes while it is open. "Why this one?" belongs to the sentence below it. */
+.sheeted .zoom, .banded .base, #hud:has(.sheet-46) :is(#acts, #places), .sheeted:not(:has([data-sheet="why"])) #narration { visibility: hidden; }
+.banded #scale { visibility: visible; }
+.banded .base { bottom: calc(var(--edge) + 9rem); }
+.banded #card { max-height: calc(100% - 2 * var(--edge) - 13rem); }
+.sheet-head, #card .title { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
+#sheets .sheet h2 { font-family: var(--serif); font-size: 1.6rem; font-weight: 500; line-height: 1.25; }
+#sheets .sheet h2:focus-visible { outline: 2px solid var(--person); outline-offset: 6px; border-radius: 4px; }
+/* The page's own sheets, which are only words. */
+#sheets .words > * + * { margin-top: 0.75rem; }
+#sheets .words > h3 { margin: 1.5rem 0 0; font-size: 1rem; font-weight: 600; color: var(--text); }
+.note { color: var(--quiet); }
+.keys > div { display: grid; grid-template-columns: 9rem 1fr; gap: 1rem; padding: 0.25rem 0; }
+kbd { font: inherit; font-weight: 500; }
+.keys dd { color: var(--quiet); }
+.switch { display: flex; justify-content: space-between; width: 100%; min-height: 2.2rem; margin-top: 1rem; padding: 0.35rem 0.75rem; border: 1px solid var(--rule); border-radius: 4px; }
+.switch span { color: var(--quiet); }
+.switch[aria-pressed="true"] { border-color: var(--text); }
+.switch[aria-pressed="true"] span { color: var(--text); font-weight: 600; }
+.switch:hover { border-color: var(--person); }
+
+#card h2 { font-size: 1.25rem; font-weight: 600; }
+#card figure { margin: 0.5rem 0; }
 #card figure svg { display: block; width: 100%; }
-.limbs line { stroke: rgb(219 232 236 / 0.40); stroke-linecap: round; }
+#card.gone figure { opacity: 0.55; }
+#card .since:empty { display: none; }
+#card .since { color: var(--quiet); }
+#card .status { margin-top: 0.35rem; color: var(--quiet); }
+#card .fate + .fate { margin-top: 0.35rem; }
+#card.gone .status { font-size: 1rem; color: var(--text); }
+#card .readings, .tissue, .card-acts:not(:empty) { margin-top: 0.75rem; padding-top: 0.6rem; border-top: 1px solid var(--line); }
+#card .readings:empty { display: none; }
+/* The legend belongs to the drawing above it. */
+#card figure + .tissue { margin-top: 0; padding-top: 0; border-top: 0; }
+#card .tissue + .since { margin-top: 0.4rem; }
+.card-acts { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+/* What can be done is in sight at every height of the window. */
+.card-acts:not(:empty) { position: sticky; bottom: calc(-1 * var(--under)); margin-bottom: calc(-1 * var(--under)); padding-bottom: var(--under); background: var(--panel); }
+.card-acts button { min-height: 2rem; padding: 0.2rem 0.75rem; border: 1px solid var(--rule); border-radius: 4px; }
+.card-acts button:hover { border-color: var(--person); }
+.limbs line { stroke: rgb(180 194 199 / 0.45); stroke-linecap: round; }
 .nodes circle { stroke: rgb(4 8 11 / 0.85); stroke-width: 1; }
-.pigment { color: var(--quiet); font-size: 12px; }
-.swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 7px; }
-#card .readings, .tissue { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--faint); }
-.tissue-bar { display: flex; gap: 1.5px; height: 8px; border-radius: 2px; overflow: hidden; }
+.pigment { margin-top: 0.6rem; color: var(--quiet); font-size: 0.85rem; }
+.swatch { display: inline-block; width: 0.7rem; height: 0.7rem; border-radius: 2px; margin-right: 0.5rem; }
+.tissue-bar { display: flex; gap: 2px; height: 0.6rem; border-radius: 2px; overflow: hidden; }
 .tissue-bar span { flex-basis: 0; }
-.tissue-key { margin-top: 7px; font-size: 12px; color: var(--quiet); }
+.tissue-key { margin-top: 0.5rem; font-size: 0.85rem; color: var(--quiet); }
 .tissue-key li { display: flex; align-items: center; }
-.tissue-key b { margin-left: auto; font-weight: 400; color: var(--text); }
-.status { margin-top: 9px; font-size: 12px; color: var(--quiet); }
+.tissue-key .figure { margin-left: auto; color: var(--text); }
 
 #hover {
-  position: absolute; top: 0; left: 0; padding: 3px 8px; border-radius: 3px; white-space: nowrap;
-  background: rgb(4 8 11 / 0.80); text-shadow: none;
+  position: absolute; top: 0; left: 0; padding: 0.2rem 0.6rem; border-radius: 4px; white-space: nowrap; background: var(--sheet);
 }
 
-#notice { position: fixed; inset: auto 0 38% 0; display: grid; justify-content: center; text-align: center; gap: 8px; color: var(--text); font-size: 15px; pointer-events: none; }
-#notice ul { color: var(--quiet); font-size: 13px; }
+/* --- frames around a picture that is not the living world --- */
+#border { position: fixed; inset: 0.4rem; border: 3px double #fff; pointer-events: none; z-index: 4; }
+#border p { position: absolute; top: 0; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 2rem); padding: 0.3rem 0.9rem; text-align: center; background: var(--sheet); }
+#prepared-line { margin-top: 0.4rem; font-size: 0.9rem; color: var(--quiet); }
+#prepared-line .plain { display: block; margin-left: -0.35rem; color: var(--text); }
+#prepared { position: fixed; inset: 0; border: 2px solid var(--person); pointer-events: none; z-index: 4; }
 
-/* Laptops: the whole card without scrolling. */
-@media (max-height: 780px) {
-  #card { padding: 9px 14px 8px; line-height: 1.36; }
-  #card figure { width: 78%; margin: 2px auto; }
-  #card .readings, .tissue { margin-top: 6px; padding-top: 6px; }
-  .tissue-key { margin-top: 4px; }
-  .status { margin-top: 5px; }
-  .masthead .readings { margin-top: 10px; }
-  #places { margin-top: 14px; }
-  #place-list button { padding: 4px 0; }
+#notice { position: fixed; inset: auto 0 42% 0; display: grid; justify-content: center; text-align: center; gap: 0.5rem; padding: 0 var(--edge); font-size: 1.25rem; pointer-events: none; }
+#notice ul { color: var(--quiet); font-size: 1rem; }
+
+/* Low windows: the list and the card give up their air before anything else goes. */
+@media (max-height: 48.75em) {
+  #card { --under: 0.6rem; padding: 0.6rem 1rem var(--under); line-height: 1.36; }
+  #card figure { width: 74%; margin: 0.1rem auto; }
+  #card .readings, .tissue, .card-acts:not(:empty) { margin-top: 0.45rem; padding-top: 0.4rem; }
+  .masthead .readings { margin-top: 0.6rem; }
+  #places { margin-top: 0.4rem; }
+  #place-list button { padding: 0.2rem 0; }
 }
-@media (max-width: 1180px) {
-  .base { grid-template-columns: 216px minmax(180px, 1fr) auto; gap: 24px; }
-  .here { display: none; }
+@media (max-width: 79.9em) {
+  .sheeted #acts { visibility: hidden; }
 }
-@media (max-width: 760px) {
-  .base { grid-template-columns: 1fr auto; }
+@media (max-width: 68.75em) {
+  .zoom-marks span:nth-child(even) { display: none; }
+}
+/* Narrow windows, and wide ones with text at 200 %: one column. */
+@media (max-width: 56em) {
+  .base { grid-template-columns: 1fr; gap: 0.75rem; }
+  .middle { order: -1; }
   .zoom { display: none; }
-  #places { display: none; }
-  #card { width: min(308px, calc(100% - 2 * var(--edge))); top: auto; bottom: 90px; max-height: 46%; }
+  #scale { grid-template-columns: auto auto; align-items: end; gap: 0.75rem; }
+  #sheets .sheet { inset: 0 0 calc(var(--edge) + 2.6rem); width: 100%; max-height: none; border: 0; border-radius: 0; background: var(--panel); z-index: 5; }
+  #sheets .sheet:has(.line-thread) { height: auto; }
+  #sheets .sheet-band { inset: auto 0 0 0; height: auto; max-height: 60%; }
+  .sheeted :is(.masthead, #rooms, .middle, #natural) { visibility: hidden; }
+  #card { top: calc(var(--edge) + 4rem); bottom: calc(var(--edge) + 2.6rem); right: var(--edge); left: var(--edge); width: auto; max-height: none; }
+  #card figure { width: 12rem; }
+  #hud:has(#place-list:not([hidden])) .middle { visibility: hidden; }
+  /* The card has the place of the readings, and of the sentence, which it says itself. */
+  #hud:has(#card:not([hidden])) :is(#world-readings, #places, .middle, #natural) { display: none; }
 }
-@media (prefers-reduced-motion: reduce) { #place-list, #fold-places::before { transition: none; } }
-@media (prefers-reduced-transparency: reduce) { #card { background: var(--ink); backdrop-filter: none; } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
+@media (prefers-reduced-transparency: reduce) { :root { --sheet: var(--panel); --shade: var(--ink); } }
+@media (forced-colors: active) {
+  #scene:focus-visible { outline: 2px solid Highlight; outline-offset: -10px; }
+  .link .lamp, .swatch, .tissue-bar span { forced-color-adjust: none; }
+  #scale-bar { border-color: CanvasText; }
+  #rooms [aria-current] { border-bottom: 2px solid Highlight; }
+  .main, #acts button, .switch, #sentence, #card, .sheet, #hover, #border p { border: 1px solid CanvasText; background: Canvas; }
+}

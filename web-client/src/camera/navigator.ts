@@ -1,7 +1,8 @@
 /** Turns pans, zooms, flights and following into one smooth view. Knows nothing about the DOM. */
 import { add, clamp, cross, dot, lerp, qArc, qRotate, scale, slerpDir, smoothstep, sub, unit, type V3 } from '../geo/vec'
+import { Redirected } from './descent'
 import {
-  clearGround, compass, Flight, MAX_DISTANCE, MIN_DISTANCE, metresPerPixel, poseOf, screenRay, type View,
+  clearGround, compass, Flight, MAX_DISTANCE, MIN_DISTANCE, metresPerPixel, poseOf, screenRay, type View, type Way,
 } from './view'
 
 export interface Terrain {
@@ -37,13 +38,25 @@ export interface Grip {
 export const naturalTilt = (distance: number): number =>
   1.17 * (1 - smoothstep(Math.log(1.2), Math.log(70), Math.log(distance)))
 
+/** 1 within a metre of the focus, 0 from six metres on. */
+const closeness = (distance: number): number => 1 - smoothstep(Math.log(1), Math.log(LIFTED_M), Math.log(distance))
+
 /** The focus rides on the bed close up and on the sea surface or land from afar. */
 export function focusHeight(t: Terrain, dir: V3, distance: number, lift: number): number {
   const ground = t.ground(dir)
   const far = smoothstep(Math.log(6), Math.log(60), Math.log(distance))
-  const near = 1 - smoothstep(Math.log(1), Math.log(LIFTED_M), Math.log(distance))
-  return lerp(ground + lift * near, Math.max(ground, t.seaLevelM), far)
+  return lerp(ground + lift * closeness(distance), Math.max(ground, t.seaLevelM), far)
 }
+
+/**
+ * How far above the bed a view keeps its focus. Only a close view says so: from afar the focus is on
+ * the sea surface, and its height over the ground there would lead under the bed or into open water.
+ */
+export const liftOf = (t: Terrain, v: Pick<View, 'dir' | 'height' | 'distance'>): number =>
+  Math.max(0, v.height - t.ground(v.dir)) * closeness(v.distance)
+
+/** How a flight ended: at its end, or because a hand or another move took the camera. */
+export type Landing = 'arrived' | 'interrupted'
 
 const turn = (a: number): number => a - 2 * Math.PI * Math.round(a / (2 * Math.PI))
 
@@ -153,6 +166,10 @@ export class Navigator {
   view: View
   /** How often a hand has moved the view. */
   touches = 0
+  /** The last move came from a hand on the picture. */
+  byHand = false
+  /** While true a hand can move nothing, and nothing is followed. */
+  locked = false
   /** What the last zoom held, until the view is moved in another way. */
   grip: Grip | null = null
   private goal: View
@@ -161,7 +178,7 @@ export class Navigator {
   private lift = 0
   /** Tilt added by hand or by a flight on top of `naturalTilt`. */
   private lean = 0
-  private flight: { path: Flight; start: number } | null = null
+  private flight: { path: Way; from: View; start: number; land: (how: Landing) => void } | null = null
   private target: (() => V3 | null) | null = null
   private last = 0
   /** The next update lands on the goal instead of gliding there. */
@@ -178,10 +195,10 @@ export class Navigator {
 
   get moving(): boolean {
     const { free: v, goal: g } = this
-    return this.snap || this.flight !== null || Math.hypot(...sub(v.dir, g.dir)) * this.terrain.radiusM > 2e-4 * v.distance
+    return this.snap || this.flight !== null || (!this.locked && Math.hypot(...sub(v.dir, g.dir)) * this.terrain.radiusM > 2e-4 * v.distance
       || Math.abs(Math.log(v.distance / g.distance)) > 2e-4 || Math.abs(v.height - g.height) > 2e-4 * v.distance
       || Math.abs(turn(v.heading - g.heading)) > 2e-4 || Math.abs(v.tilt - g.tilt) > 2e-4
-      || Math.abs(v.shift[0] - g.shift[0]) > 2e-4
+      || Math.abs(v.shift[0] - g.shift[0]) > 2e-4 || Math.abs(v.shift[1] - g.shift[1]) > 2e-4)
   }
 
   /** At its goal to within a hundredth of the picture; a body that is followed may keep moving. */
@@ -198,29 +215,74 @@ export class Navigator {
 
   private adopt(v: View): void {
     this.lean = v.tilt - naturalTilt(v.distance)
-    this.keepLift(v)
+    this.lift = liftOf(this.terrain, v)
+  }
+
+  get flying(): boolean {
+    return this.flight !== null
   }
 
   /**
-   * Height of the focus over the ground it rides on. From afar it rides by itself, and what a view from
-   * there has for a height, such as sea level over a continent, says nothing about how it should land.
+   * Fly to `to`. With `target`, the focus then stays on that moving planet-centred point. `way` makes
+   * the path from the view of now; left out, it is a short flight.
    */
-  private keepLift(v: View): void {
-    this.lift = v.distance < LIFTED_M ? v.height - focusHeight(this.terrain, v.dir, v.distance, 0) : 0
+  flyTo(to: View, now: number, target: (() => V3 | null) | null = null, way?: (from: View, to: View) => Way): Promise<Landing> {
+    this.drop()
+    this.byHand = false
+    this.grip = null
+    const end = { ...to, shift: [...to.shift] as [number, number] }
+    const from = this.view
+    const path = way ? way(from, end) : new Flight(from, end, this.terrain.radiusM)
+    this.goal = { ...end }
+    this.target = target
+    this.adopt(to)
+    return new Promise((land) => { this.flight = { path, from, start: now, land } })
   }
 
-  /** Fly to `to`. With `target`, the focus then stays on that moving planet-centred point. */
-  flyTo(to: View, now: number, target: (() => V3 | null) | null = null): void {
-    this.flight = { path: new Flight(this.view, { ...to }, this.terrain.radiusM), start: now }
-    this.grip = null
-    this.goal = { ...to }
+  /**
+   * Let a flight under way end somewhere else, at the same time and without a jump. `way` as for
+   * `flyTo`; left out, a short flight.
+   */
+  redirect(to: View, now: number, target: (() => V3 | null) | null, way?: (from: View, to: View) => Way): void {
+    const { flight } = this
+    if (!flight) return
+    const end = { ...to, shift: [...to.shift] as [number, number] }
+    const next = way ? way(flight.from, end) : new Flight(flight.from, end, this.terrain.radiusM, flight.path.durationMs)
+    flight.path = new Redirected(flight.path, next, now - flight.start)
+    this.goal = { ...end }
     this.target = target
     this.adopt(to)
   }
 
+  /** Turn the whole view around the axis of the planet, for a camera that stands still while the planet turns. */
+  turnWest(angle: number): void {
+    const c = Math.cos(angle)
+    const s = Math.sin(angle)
+    const about = ([x, y, z]: V3): V3 => [c * x - s * y, s * x + c * y, z]
+    this.grip = null
+    this.goal.dir = about(this.goal.dir)
+    this.free = { ...this.free, dir: about(this.free.dir) }
+  }
+
+  /** End the flight at its end point, now. */
+  finish(): void {
+    const { flight } = this
+    if (!flight) return
+    this.flight = null
+    this.snap = true
+    flight.land('arrived')
+  }
+
+  private drop(): void {
+    const { flight } = this
+    this.flight = null
+    flight?.land('interrupted')
+  }
+
   /** Be there at once. */
   jumpTo(to: View, target: (() => V3 | null) | null = null): void {
-    this.flight = null
+    this.drop()
+    this.byHand = false
     this.grip = null
     this.view = to
     this.free = to
@@ -230,10 +292,15 @@ export class Navigator {
     this.adopt(to)
   }
 
+  /** Keep the focus on a moving planet-centred point from here on. */
+  follow(target: () => V3 | null): void {
+    this.target = target
+  }
+
   release(): void {
     if (!this.target) return
     this.target = null
-    this.keepLift(this.goal)
+    this.lift = liftOf(this.terrain, this.goal)
   }
 
   /** Shift the focus on screen, for example to make room for a panel. */
@@ -244,15 +311,17 @@ export class Navigator {
 
   private takeOver(): void {
     this.touches++
+    this.byHand = true
     this.grip = null
     if (!this.flight) return
-    this.flight = null
+    this.drop()
     this.goal = { ...this.view, shift: this.goal.shift }
     this.adopt(this.view)
   }
 
   /** Drag the ground by `dx`, `dy` CSS pixels. */
   pan(dx: number, dy: number, heightPx: number): void {
+    if (this.locked) return
     this.takeOver()
     this.release()
     const g = this.goal
@@ -271,6 +340,7 @@ export class Navigator {
 
   /** Swing around the focus. */
   orbit(dHeading: number, dTilt: number): void {
+    if (this.locked) return
     this.takeOver()
     const g = this.goal
     g.heading += dHeading
@@ -284,6 +354,7 @@ export class Navigator {
 
   /** Multiply the distance by `factor`, holding a ground point at its place in the picture when given. */
   zoom(factor: number, hold: Grip | null): void {
+    if (this.locked) return
     this.takeOver()
     const g = this.goal
     g.distance = clamp(g.distance * factor, MIN_DISTANCE, MAX_DISTANCE)
@@ -297,6 +368,7 @@ export class Navigator {
   update(now: number): View {
     const dt = clamp((now - this.last) / 1000, 0, 1)
     this.last = now
+    if (this.locked) return this.view
     const { radiusM } = this.terrain
     const point = this.target?.() ?? null
     if (this.target && !point) this.release()
@@ -307,13 +379,16 @@ export class Navigator {
       g.height = r - radiusM
     }
     if (this.flight) {
-      const { path, start } = this.flight
+      const { path, start, land } = this.flight
       if (point) {
         path.to.dir = g.dir
         path.to.height = g.height
       }
       this.free = path.at(now - start)
-      if (now - start >= path.durationMs) this.flight = null
+      if (now - start >= path.durationMs) {
+        this.flight = null
+        land('arrived')
+      }
     } else {
       g.tilt = clamp(naturalTilt(g.distance) + this.lean, 0, MAX_TILT)
       if (!point) g.height = focusHeight(this.terrain, g.dir, g.distance, this.lift)
