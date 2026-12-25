@@ -321,7 +321,7 @@ const organism = object({
   phenotype: list(number, 6, 6), tissue_simplex: list(share, 11, 11), brain_mse: number,
   patho: orNull(object({ infections: list((v) => v), memory: list(number) })),
   world_key: hex(16), birth_tick: tick, genome_hash: hex(16),
-  /** Speed against the water by its own force. 0: it is not pushing. */
+  /** Level speed against the water by its own force. 0: it is not pushing. Sinking and rising are in neither speed. */
   own_speed_mm_s: between(0, Infinity),
   drift_speed_mm_s: between(0, Infinity),
   holds_bed: flag,
@@ -347,7 +347,7 @@ const site = object({
 
 const drill = object({
   world: whole(), tick, cell, site, layer_count: count, total_strata_ir_umol: number, fossil_count: count,
-  /** From the surface down. */
+  /** Oldest first: the last one is the surface. */
   layers: list(object({
     age_kyr: count, deposited_tick: tick, thickness_mm: count, lithology: text, delta13c_x10: number,
     ir_umol: number, flags: whole(0, 255),
@@ -547,6 +547,8 @@ const about = ruled(object({
   wire_version: whole(1),
   checks: object({
     passed: count, failed: count, open: count, gates_blake3: hex(64),
+    /** The engine the checks ran on. Null when their report does not name it; then say so. */
+    engine_commit: orNull(hex(40)),
     items: list(object({ gate: whole(1), name: text, standing: oneOf('pass', 'fail', 'open'), evidence: text })),
   }),
   scales: list(object({ key: text, label: text, value: number, unit: text, meaning: text })),
@@ -594,15 +596,20 @@ const series = ruled(object({
   events: list(event),
 }), (s) => rising(s.rows.map((r) => r.tick)) ? null : 'rows: ticks must rise')
 
-const census = object({ living: count, dormant: count, nodes_median: orNull(number) })
+const census = object({
+  /** Everyone awake or dormant, exactly at that tick. */
+  total: count,
+  /** The three below are those of the newest series row that is not later. */
+  row_tick: tick, living: count, dormant: count, nodes_median: orNull(number),
+})
 const since = ruled(object({
   ...world, from_tick: tick, born: count, died: count,
   /** Largest first; adds up to `died`. */
   causes: list(object({ cause: oneOf(...DEATH_CAUSES), count })),
   then: census, now: census,
-  /** Of everyone awake or dormant at `from_tick`: how many are still here or have a descendant here. Both parents count. */
+  /** Of the `then.total` who were here: how many are still here or have a descendant here. Both parents count. */
   survivors: object({
-    then: count, left: count,
+    left: count,
     /** At most 256, largest first: the body, whether it is itself still here, and its descendants now. */
     lines: list(object({ id, itself: flag, now: count }), 0, 256),
   }),
@@ -613,8 +620,8 @@ const since = ruled(object({
 }), (s) => {
   if (s.causes.reduce((n, c) => n + c.count, 0) !== s.died) return 'causes: the counts do not add up to died'
   if (s.from_tick > s.tick) return 'from_tick is later than tick'
-  if (s.then.living + s.then.dormant + s.born - s.died !== s.now.living + s.now.dormant) return 'then + born - died is not now'
-  if (s.survivors.then !== s.then.living + s.then.dormant) return 'survivors.then is not everyone who was here'
+  if (s.then.total + s.born - s.died !== s.now.total) return 'then + born - died is not now'
+  if (s.survivors.left > s.then.total) return 'survivors.left is more than were here'
   return null
 })
 
@@ -716,8 +723,10 @@ const watchAnswered = ruled(object({
   answer: oneOf(...WATCH_ANSWERS),
   /** Null when it could not be measured, for example for a watch that was not finished. */
   measured: orNull(object({
-    /** Length of the way by its own force, and of the way the water carried it. */
+    /** Length of the way by its own force, and of the way the water carried it. Both are level. */
     own_mm: between(0, Infinity), water_mm: between(0, Infinity),
+    /** How much higher it ended; below zero it sank. In neither of the two above. */
+    rose_mm: number,
     every_ticks: whole(1),
     /** Millimetres east, north and up from its start. */
     body_path_mm: list(vec3, 1), water_path_mm: list(vec3, 1),
@@ -784,7 +793,7 @@ const entry = byKind('kind', {
   look: data({}),
   watch: data({
     number: whole(1), stage: oneOf('opened', 'answered'), opened_seq: orNull(whole(1)), answer: orNull(oneOf(...WATCH_ANSWERS)),
-    from_tick: orNull(tick), to_tick: orNull(tick), own_mm: orNull(number), water_mm: orNull(number), disagree: flag,
+    from_tick: orNull(tick), to_tick: orNull(tick), own_mm: orNull(number), water_mm: orNull(number), rose_mm: orNull(number), disagree: flag,
   }),
   specimen: data({ number: whole(1), genome_hash: hex(16), digest: hex(64) }),
   note: data({ about_seq: orNull(whole(1)) }),
@@ -838,15 +847,15 @@ const swimTest = ruled(object({
   engine_format: orNull(whole(1)),
   /** Name of the physics settings. */
   profile: text,
-  /** `own_settings` is the present way. The rest are older ones or variants with changed brains or groups. */
+  /** `own_settings` is the present way. The rest are older ones, or side tests of other groups or changed brains. */
   way: text,
   /** Null when no body could be tested. */
   speed_over_drift: orNull(between(0, Infinity)), steering_gain_mm: orNull(number),
   /** Of 8 directions, in how many the body came closer than its shuffled twin. Null when it was not tested so. */
   directions: orNull(object({ tested: whole(1), positive: count })),
   bodies: count,
-  /** 1 is the strict rule. 2 to 4 are looser ones, used when fewer than 4 bodies fit. */
-  group_rule: whole(1, 4),
+  /** 1 is the strict rule. 2 to 4 are looser ones, used when fewer than 4 bodies fit. Null: the score does not name it. */
+  group_rule: orNull(whole(1, 4)),
   /** Both numbers are above their bars in this one row. */
   reached_both: flag,
   /** Tested under the present physics and in the present way. Only such rows are "tested worlds" on the page. */
@@ -1137,10 +1146,10 @@ export function directionOf(base: number, value: number): Direction {
   return value > base ? 'more' : 'fewer'
 }
 
-/** "Little changed. That is a result too." */
+/** "Little changed. That is a result too." Never said about one and the same row. */
 export function littleChanged(then: Typed<typeof census>, now: Typed<typeof census>): boolean {
   const near = (a: number | null, b: number | null): boolean => a !== null && b !== null && Math.abs(b - a) < 0.05 * a
-  return near(then.living, now.living) && near(then.dormant, now.dormant) && near(then.nodes_median, now.nodes_median)
+  return now.row_tick > then.row_tick && near(then.living, now.living) && near(then.dormant, now.dormant) && near(then.nodes_median, now.nodes_median)
 }
 
 /** Within 0.1 % of what the computer can hold. */
