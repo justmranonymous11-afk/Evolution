@@ -341,6 +341,14 @@ Both corrections close a way in which a stroke that goes nowhere was paid. No co
 - **Another gap, against swimmers.** Floating bodies that the current presses against such an edge (9 and 15 % of the floating ones that do not stroke) have a mean factor of 0.77 and 0.87, the others 0.41
   and 0.47. It is a gain for doing nothing. Without these bodies the gain of the driven ones is +18.1 % (se 2.0) and +20.4 % (se 4.3).
 
+### 8d. Selection (C) again, from two other starts, written 2026-12-26 before the runs
+- **Why.** 8b was measured before the corrections of 8c, one start of two passed, and one family led it.
+- **Starts.** The world of entry 3 (20261221, rate 0.2) at tick 40,000 and at 160,000. Bodies that pay for strokes there within 128 ticks: 36 and 34. At 120,000 there are only 9, so
+  that start could tell little and is left out. Arms and command as in 8b, engine as corrected.
+- **What counts as a confirmation.** In a start: at the end at least 20 travellers under `v21-r3`, at least 1.5 times those of `v21-r2` and more than under the cure alone, from at least 3
+  bodies of the start, none of them with more than half of the travellers. The stop rule of entry 8 stays: 5.3 ends if `v21-r3` ends in both starts below 20 and below 1.5 times `v21-r2`.
+- **My forecast.** One start of two or none; a confirmation in both has a chance of about 10 % (a guess). Travellers that push against an edge are counted apart.
+
 ## Running since 2026-12-25, do not repeat
 Brief 5.3 is built, filtered, reviewed and tested for selection (entry 8). Its runs from one cell (D) have not been started.
 On the cloud machine since 2026-12-26 04:11 UTC: brief 5.2 with seed 20261224 at mutation rate 0.2 on `v21-r2`, to tick 80,000. Its twin at the normal rate
