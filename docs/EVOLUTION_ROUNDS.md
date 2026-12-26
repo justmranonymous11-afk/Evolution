@@ -312,6 +312,35 @@ Everything down to "Measured" was fixed before the law ran once. All forecasts a
   with selection. A new measured gap: a body of pure fat (16 % above the water) lags behind the water by 3.6 mm/s and gets that flow for nothing; at
   1,008 kg/m3 it is 0.8 mm/s.
 
+### 8c. Review: two corrections to the averaging, and the filter by a second route, 2026-12-26
+Both corrections close a way in which a stroke that goes nowhere was paid. No constant changed.
+- **1. The limit was laid on the wrong thing.** Entry 8 says: a mean of the velocity vector over about 4 s, at most 50 mm/s. The code first cut every single tick to 50 mm/s and then took
+  the mean. That cuts the fast part of a stroke and not its slow way back. One tick at 100 mm/s forward and five at 20 mm/s back end where they began, and were paid 2.3 times as much as
+  rest (measured in a test). Now the mean is taken first and the limit is laid on the mean.
+- **2. Swimming against a wall was paid like travel.** At a cell edge that cannot be passed (land or a shoal behind it) the engine puts a body 2 cm back. The law left that tick out and
+  kept the mean. So a body could swim the same 2 cm for ever: 5 mm/s against the edge gave 1.80 times the uptake of rest, exactly as much as real travel. Now the body loses its lasting speed
+  towards the edge when it is stopped, and gets 1.24 times (tests). A body that the current presses against the edge keeps its flow. A body put back in its first tick starts at rest.
+- **Looked for and not found.** Closed strokes of all shapes (4 to 16 ticks long, 1 to 3 of them fast, up to 50 mm/s, straight or while the body turns once in 2 or 8 s) pay at most 5 %
+  more than rest. A body that swims in circles gets less than on a straight way. Stored between two ecology steps and loaded, a world goes on bit for bit the same.
+- **What is left, small.** The memory of a newborn cell or of a body just let go from the bed starts empty. In its first 4 s a usual stroke on the spot (8 to 14 mm/s rms) pays 3 to 8 % more
+  than rest, a very hard one more; a body that let go and held on again every second would get 33 % (sums, not runs). In the filter less than 0.4 % of the counted time belongs to such young memories.
+- **The filter by a second route.** Another program, written for the review, with its own copy of the law. The same start runs twice; a random half of the muscular bodies strokes in the first
+  run and the other half in the second, so driven and undriven bodies share one world. 256 ticks untouched, 256 treated, 512 counted, command 3. Net of the strokes, bodies that lived.
+
+| world | class | bodies | lasting speed, mm/s | law as in 8a | **law as corrected** | cure alone | 8a (law) |
+|---|---|---|---|---|---|---|---|
+| 20261221, 200k | floating | 837 | 0.7 to 3.1 | +14.4 % (se 2.0) | **+14.7 % (se 2.0)** | -1.9 % (se 0.3) | +14.4 % (se 2.3) |
+| 20261221, rate 0.2, 80k | floating | 235 | 1.5 to 5.7 | +16.0 % (se 4.1) | **+15.5 % (se 4.2)** | -4.6 % (se 0.8) | +22.4 % (se 4.5) |
+| 20261221, 200k | bed | 323 | 0 to 0.7 | -8.9 % (se 2.0) | **-5.3 % (se 1.7)** | -5.2 % (se 1.2) | other comparison |
+| 20261221, rate 0.2, 80k | bed | 139 | 0 to 5.7 | +11.2 % (se 4.3) | **+5.0 % (se 4.5)** | -5.0 % (se 1.3) | other comparison |
+
+- **Reading.** The normal world is confirmed. In the fast world the sign is confirmed and the size is lower than in 8a; +15.5 % is only 1.3 standard errors above the bar of +10 %. The gain
+  comes from the law and not from the cure. On the bed of the fast world a gain is not shown. Weak strokes (command 0.3, law as in 8a): +2.5 % (se 2.4).
+- **The law is applied as written.** Income of single bodies in one ecology step against `v21-r2` from the same state, against the factor worked out by the second program: 2 worlds, 8,884
+  bodies with enough income to tell, none off by more than rounding.
+- **Another gap, against swimmers.** Floating bodies that the current presses against such an edge (9 and 15 % of the floating ones that do not stroke) have a mean factor of 0.77 and 0.87, the others 0.41
+  and 0.47. It is a gain for doing nothing. Without these bodies the gain of the driven ones is +18.1 % (se 2.0) and +20.4 % (se 4.3).
+
 ## Running since 2026-12-25, do not repeat
 Brief 5.3 is built, filtered and tested for selection (entry 8). Its runs from one cell (D) have not been started.
 

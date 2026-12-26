@@ -245,13 +245,17 @@ fn high_z(o: &Organism) -> f64 {
     if o.mechanics.pos.is_empty() { o.position[2] + o.root_r_p_fast() }
     else { o.mechanics.pos.iter().zip(&o.mechanics.radii).map(|(p, r)| p[2] + r).fold(f64::NEG_INFINITY, f64::max) }
 }
-/// Velocity relative to the water as the water renewal law takes it, at most 5 cm/s.
+/// Velocity of one tick relative to the water; the 5 cm/s limit of the water renewal law belongs to the mean over 128 of them.
 fn rel_vel(o: &Organism, e: &EnvCell) -> [f64; 3] {
     let u = local_water_current_3d(e, o.position[2]);
     let r: [f64; 3] = std::array::from_fn(|d| o.step_vel_ms[d] - u[d]);
-    let l = len3(r);
-    if !l.is_finite() { [0.0; 3] } else if l > 0.05 { r.map(|x| x * 0.05 / l) } else { r }
+    if len3(r).is_finite() { r } else { [0.0; 3] }
 }
+/// The engine put the body back from a cell edge it could not pass (1.5 m or 2 m from the middle, less 2 cm). No motion through water.
+fn put_back(o: &Organism) -> bool { let r = o.position[0].hypot(o.position[1]); (r - 1.98).abs() < 1e-9 || (r - 1.48).abs() < 1e-9 }
+/// What the law keeps of the lasting velocity of a body put back from an edge: nothing towards the edge.
+fn stopped(v: [f64; 3], o: &Organism) -> [f64; 3] { let r = o.position[0].hypot(o.position[1]).max(1e-12); let n = [o.position[0] / r, o.position[1] / r]; let s = (v[0] * n[0] + v[1] * n[1]).max(0.0); [v[0] - s * n[0], v[1] - s * n[1], v[2]] }
+fn within_limit(v: [f64; 3]) -> [f64; 3] { let l = len3(v); if l > 0.05 { v.map(|x| x * 0.05 / l) } else { v } }
 fn len3(v: [f64; 3]) -> f64 { (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() }
 fn env_ticks(name: &str) -> anyhow::Result<u64> { Ok(std::env::var(name).unwrap_or_else(|_| "0".into()).parse()?) }
 
@@ -334,7 +338,7 @@ fn ride(path: &str, profile: &str, kind: &str, v: f64, ticks: u64, out: &str) ->
             let e = &w.env_buf()[o.cell]; let el = e.elevation_m;
             let v = rel_vel(o, e); r.slip += len3(v);
             if o.cell != r.mc { let k = if len3(v) > 0.0 { len3(r.mv) / len3(v) } else { 0.0 }; if k > 0.0 { r.mv = v.map(|x| x * k); } r.mc = o.cell; }
-            r.mn = (r.mn + 1.0).min(128.0); for d in 0..3 { r.mv[d] += (v[d] - r.mv[d]) / r.mn; }
+            if put_back(o) { r.mv = stopped(r.mv, o); } else { r.mn = (r.mn + 1.0).min(128.0); for d in 0..3 { r.mv[d] += (v[d] - r.mv[d]) / r.mn; } r.mv = within_limit(r.mv); }
             r.ls += len3(r.mv); r.anch += u32::from(o.sessile_anchored); r.surf += u32::from(!o.sessile_anchored && e.sea_level_m - high_z(o) < 1e-4);
             r.zs += o.position[2] - el; r.bed += u32::from(low_z(o) - el < 1e-5);
             r.last = w.tick; r.fxe = o.fixed; r.ige = o.ingested; r.oxe = o.oxidized + o.fermented; r.bio = o.biomass; r.sen = o.senescence_load_ppm();
@@ -354,17 +358,18 @@ fn ride(path: &str, profile: &str, kind: &str, v: f64, ticks: u64, out: &str) ->
 
 /// Does selection keep bodies that travel by their own paid strokes? Untouched world, one line every EVERY ticks.
 /// A traveller paid for a stroke in the last 512 ticks, moves at least 2 mm/s lasting (128 ticks, relative to the
-/// water) and is not in mid-water.
+/// water) and is not in mid-water. trav_edge: those put back from an edge they cannot pass in the last 512 ticks.
+/// trav_families: ancestor among the bodies of the start and the number of its travellers.
 fn travel(path: &str, profile: &str, ticks: u64, every: u64, out: &str) -> anyhow::Result<()> {
     let mut w = load(path, profile, &std::env::var("MODS").unwrap_or_default())?;
     w.life.track_ecology_ledger = true;
     w.life.track_stroke_telemetry = true;
-    struct T { v: [f64; 3], n: f64, cell: usize, paid: u64 }
+    struct T { v: [f64; 3], n: f64, cell: usize, paid: u64, edge: u64 }
     let mut m: HashMap<u64, T> = HashMap::new();
     let mut births: HashMap<u64, u32> = HashMap::new();
     let mut root: HashMap<u64, u64> = HashMap::new(); // body -> its ancestor (mother line) among the bodies of the start
     let mut f = std::fs::File::create(out)?;
-    writeln!(f, "tick\tbodies\tbiomass\tfixed\tsurface\tbed\tanchored\tmid\tmuscle_nerve\tpaid512\ttravellers\ttrav_surface\ttrav_bed\ttrav_anchored\ttrav_young\tother_young\teaten\ttrav_founders\ttrav_largest_family")?;
+    writeln!(f, "tick\tbodies\tbiomass\tfixed\tsurface\tbed\tanchored\tmid\tmuscle_nerve\tpaid512\ttravellers\ttrav_surface\ttrav_bed\ttrav_anchored\ttrav_young\tother_young\teaten\ttrav_founders\ttrav_largest_family\ttrav_edge\ttrav_cells\ttrav_families")?;
     let end = w.tick + 512 + ticks;
     while w.tick < end {
         w.step().map_err(anyhow::Error::msg)?;
@@ -374,26 +379,27 @@ fn travel(path: &str, profile: &str, ticks: u64, every: u64, out: &str) -> anyho
         for x in &w.life.last_step_paid_strokes { if x.paid_uj > 0 { paid.insert(x.org_id); } }
         for o in &w.life.organisms {
             let v = rel_vel(o, &w.env_buf()[o.cell]);
-            let t = m.entry(o.id).or_insert(T { v: [0.0; 3], n: 0.0, cell: o.cell, paid: 0 });
+            let t = m.entry(o.id).or_insert(T { v: [0.0; 3], n: 0.0, cell: o.cell, paid: 0, edge: 0 });
             if t.cell != o.cell { if len3(v) > 0.0 { let k = len3(t.v) / len3(v); t.v = v.map(|x| x * k); } t.cell = o.cell; }
-            t.n = (t.n + 1.0).min(128.0); for d in 0..3 { t.v[d] += (v[d] - t.v[d]) / t.n; }
+            if put_back(o) { t.v = stopped(t.v, o); t.edge = now; } else { t.n = (t.n + 1.0).min(128.0); for d in 0..3 { t.v[d] += (v[d] - t.v[d]) / t.n; } t.v = within_limit(t.v); }
             if paid.contains(&o.id) { t.paid = now; }
         }
         if (end - now) % every != 0 { continue; }
         let live: BTreeSet<u64> = w.life.organisms.iter().map(|o| o.id).collect();
         m.retain(|id, _| live.contains(id));
         let (mut c, mut tc, mut mn, mut ps, mut tr, mut ty, mut oy) = ([0u32; 4], [0u32; 4], 0u32, 0u32, 0u32, 0u32, 0u32);
-        let mut fam: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut fam: BTreeMap<u64, u32> = BTreeMap::new(); let (mut te, mut tcells) = (0u32, BTreeSet::new());
         for o in &w.life.organisms {
             let e = &w.env_buf()[o.cell]; if o.land.is_some() { continue; }
             let k = if o.sessile_anchored { 2 } else if e.sea_level_m - high_z(o) < 1e-4 { 0 } else if low_z(o) - e.elevation_m < 1e-5 { 1 } else { 3 };
             let t = &m[&o.id]; let p = t.paid > 0 && now - t.paid < 512; let y = births.get(&o.id).copied().unwrap_or(0);
             c[k] += 1; mn += u32::from(o.expr.muscle > 0.02 && o.expr.neural > 0.02 && o.nodes > 1); ps += u32::from(p);
-            if p && k != 3 && len3(t.v) >= 0.002 { tr += 1; tc[k] += 1; ty += y; *fam.entry(root.get(&o.id).copied().unwrap_or(o.id)).or_insert(0u32) += 1; } else { oy += y; }
+            if p && k != 3 && len3(t.v) >= 0.002 { tr += 1; tc[k] += 1; ty += y; te += u32::from(t.edge > 0 && now - t.edge < 512); tcells.insert(o.cell); *fam.entry(root.get(&o.id).copied().unwrap_or(o.id)).or_insert(0u32) += 1; } else { oy += y; }
         }
         births.clear();
-        writeln!(f, "{now}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{mn}\t{ps}\t{tr}\t{}\t{}\t{}\t{ty}\t{oy}\t{}\t{}\t{}", w.life.organisms.len(), w.life.organisms.iter().map(|o| o.biomass).sum::<i64>(),
-            w.life.gross_fixed, c[0], c[1], c[2], c[3], tc[0], tc[1], tc[2], w.life.predation_deaths, fam.len(), fam.values().max().copied().unwrap_or(0))?;
+        writeln!(f, "{now}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{mn}\t{ps}\t{tr}\t{}\t{}\t{}\t{ty}\t{oy}\t{}\t{}\t{}\t{te}\t{}\t{}", w.life.organisms.len(), w.life.organisms.iter().map(|o| o.biomass).sum::<i64>(),
+            w.life.gross_fixed, c[0], c[1], c[2], c[3], tc[0], tc[1], tc[2], w.life.predation_deaths, fam.len(), fam.values().max().copied().unwrap_or(0), tcells.len(),
+            fam.iter().map(|(a, n)| format!("{a}:{n}")).collect::<Vec<_>>().join(" "))?;
     }
     std::fs::write(format!("{out}.gnsz"), world_server::history::pack(&w)?.1)?;
     Ok(())

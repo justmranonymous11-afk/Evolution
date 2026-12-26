@@ -34,7 +34,7 @@ pub const RENEWAL_BODY_D_M: f64 = 0.014;
 pub const RENEWAL_TURBULENCE_MS: f64 = 0.0015;
 /// Speed at which the factor is 1, m/s.
 pub const RENEWAL_REFERENCE_MS: f64 = 0.015;
-/// Uptake no longer rises above this speed, m/s.
+/// Uptake no longer rises above this lasting speed, m/s.
 pub const RENEWAL_SPEED_LIMIT_MS: f64 = 0.05;
 /// Averaging time of the velocity in ticks (4 s at 32 ticks per second).
 pub const RENEWAL_MEAN_TICKS: u8 = 128;
@@ -110,30 +110,33 @@ impl RenewalMean {
             && norm(self.v) <= RENEWAL_SPEED_LIMIT_MS * (1.0 + 1e-9)
     }
 
-    /// Takes in the velocity of one tick. `blocked`: the engine put the body back from a cell
-    /// edge it could not pass; that jump is no motion through water.
-    fn next(old: Option<&Self>, id: u64, cell: u16, slip: [f64; 3], blocked: bool) -> Self {
-        let mut r = if slip.iter().all(|x| x.is_finite()) {
-            slip
-        } else {
-            [0.0; 3]
-        };
+    /// Takes in the velocity of one tick. `stopped`: the engine put the body back from a cell edge
+    /// it could not pass, seen in this direction from the middle of the cell. That jump is no
+    /// motion through water, and the body has lost its speed towards the edge; without this a
+    /// stroke against an edge would be paid as if it travelled.
+    ///
+    /// The limit is laid on the mean and not on the single tick: cutting the fast part of a stroke
+    /// and not its slow way back would turn a stroke that goes nowhere into lasting speed.
+    fn next(
+        old: Option<&Self>,
+        id: u64,
+        cell: u16,
+        slip: [f64; 3],
+        stopped: Option<[f64; 2]>,
+    ) -> Self {
+        let mut r = slip;
         let mut len = norm(r);
-        if len > RENEWAL_SPEED_LIMIT_MS {
-            let k = if len.is_finite() {
-                RENEWAL_SPEED_LIMIT_MS / len
-            } else {
-                0.0
-            };
-            r = r.map(|x| x * k);
-            len = norm(r);
+        if !(r.iter().all(|x| x.is_finite()) && len.is_finite())
+            || (stopped.is_some() && old.is_none())
+        {
+            (r, len) = ([0.0; 3], 0.0);
         }
         let Some(old) = old else {
             return Self {
                 id,
                 cell,
                 n: 1,
-                v: r,
+                v: within_limit(r),
             };
         };
         let mut m = Self { cell, ..*old };
@@ -142,14 +145,43 @@ impl RenewalMean {
             let k = norm(old.v) / len;
             m.v = r.map(|x| x * k);
         }
-        if !blocked {
+        if let Some(out) = stopped {
+            let speed = m.v[0] * out[0] + m.v[1] * out[1];
+            if speed > 0.0 {
+                m.v[0] -= speed * out[0];
+                m.v[1] -= speed * out[1];
+            }
+        } else {
             m.n = old.n.saturating_add(1).min(RENEWAL_MEAN_TICKS);
             let n = f64::from(m.n);
             for (v, x) in m.v.iter_mut().zip(r) {
                 *v += (x - *v) / n;
             }
+            m.v = within_limit(m.v);
         }
         m
+    }
+}
+
+/// The same direction, not longer than [`RENEWAL_SPEED_LIMIT_MS`].
+#[inline]
+fn within_limit(v: [f64; 3]) -> [f64; 3] {
+    let len = norm(v);
+    if len > RENEWAL_SPEED_LIMIT_MS {
+        v.map(|x| x * (RENEWAL_SPEED_LIMIT_MS / len))
+    } else {
+        v
+    }
+}
+
+/// Direction from the middle of the cell to a body, of length 1; zero in the middle.
+#[inline]
+fn outward(position: [f64; 3]) -> [f64; 2] {
+    let r = sqrt_nonneg_exact(position[0] * position[0] + position[1] * position[1]);
+    if r > 1e-12 && r.is_finite() {
+        [position[0] / r, position[1] / r]
+    } else {
+        [0.0; 2]
     }
 }
 
@@ -397,7 +429,7 @@ impl Life {
                 o.id,
                 c as u16,
                 slip,
-                o.step_boundary_blocked,
+                o.step_boundary_blocked.then(|| outward(o.position)),
             ));
         }
         self.sh_transport = ShTransport::WaterRenewal(means);
@@ -573,7 +605,7 @@ mod tests {
                 1,
                 7,
                 v(f64::from(k) * DT),
-                false,
+                None,
             ));
         }
         m.unwrap()
@@ -584,7 +616,7 @@ mod tests {
         let mut m = settle(640, &v);
         let mut sum = 0.0;
         for k in 640..800 {
-            m = RenewalMean::next(Some(&m), 1, 7, v(f64::from(k) * DT), false);
+            m = RenewalMean::next(Some(&m), 1, 7, v(f64::from(k) * DT), None);
             if k % 8 == 0 {
                 sum += aquatic_sh_renewal(0.8, m.speed_ms()) / 20.0;
             }
@@ -608,23 +640,130 @@ mod tests {
         }
     }
 
+    /// One fast tick forward and five slow ones back end where they began. The fast tick is above
+    /// the speed limit; cut to it alone, the pair would count as 8 mm/s and pay 2.3 times rest.
+    #[test]
+    fn a_fast_stroke_with_a_slow_way_back_is_not_paid() {
+        let there_and_back = |t: f64| {
+            if ((t / DT).round() as u32).is_multiple_of(6) {
+                0.1
+            } else {
+                -0.02
+            }
+        };
+        let on_the_spot =
+            exchange(|t| [there_and_back(t), 0.0, 0.0]) / aquatic_sh_renewal(0.8, 0.0);
+        assert!((on_the_spot - 1.0).abs() < 0.02, "{on_the_spot}");
+        // The way it really covers still counts, whatever carries it.
+        let travel = aquatic_sh_renewal(0.8, 0.005);
+        for got in [
+            exchange(|t| [there_and_back(t) + 0.005, 0.0, 0.0]),
+            exchange(|t| [there_and_back(t), 0.005, 0.0]),
+        ] {
+            assert!((got / travel - 1.0).abs() < 0.02, "{}", got / travel);
+        }
+    }
+
+    /// Whatever the shape of a stroke: if it ends where it began, it pays at most 5 % more than
+    /// rest, also while the body turns. Turning never makes travel worth more.
+    #[test]
+    fn closed_strokes_of_every_shape_and_turning_bodies() {
+        let still = aquatic_sh_renewal(0.8, 0.0);
+        for cycle in 4..=16u32 {
+            for quick in 1..=3u32 {
+                for peak in [0.02, 0.05, 0.1] {
+                    for turn_s in [f64::INFINITY, 2.0, 8.0] {
+                        let back = peak * f64::from(quick) / f64::from(cycle - quick);
+                        let stroke = |t: f64| {
+                            let k = (t / DT).round() as u32;
+                            let v = if k % cycle < quick { peak } else { -back };
+                            // One heading for a whole cycle, or the stroke would not be closed.
+                            let start = f64::from(k - k % cycle) * DT;
+                            let (s, c) = (std::f64::consts::TAU * start / turn_s).sin_cos();
+                            [v * c, v * s, 0.0]
+                        };
+                        if back > peak || (peak > 0.05 && turn_s.is_finite()) {
+                            // The same shape turned round, or a body that swings on a circle.
+                            continue;
+                        }
+                        let pay = exchange(stroke) / still;
+                        assert!(
+                            (0.99..1.05).contains(&pay),
+                            "{quick} of {cycle} ticks at {peak} m/s, turn in {turn_s} s: {pay}"
+                        );
+                    }
+                }
+            }
+        }
+        let straight = aquatic_sh_renewal(0.8, 0.005);
+        let mut last = still * 0.999;
+        for turn_s in [2.0, 4.0, 8.0, 16.0, 32.0] {
+            let pay = exchange(|t| {
+                let (s, c) = (std::f64::consts::TAU * t / turn_s).sin_cos();
+                [0.005 * c, 0.005 * s, 0.0]
+            });
+            assert!(pay > last && pay < straight, "turn in {turn_s} s");
+            last = pay;
+        }
+    }
+
+    /// A stroke against an edge that cannot be passed goes 2 cm and is put back, again and again.
+    /// It must not be paid like travel; a body the current holds at the edge keeps its flow.
+    #[test]
+    fn swimming_against_an_edge_is_not_travel() {
+        const U: f64 = 0.005;
+        let pay = |own: f64, current: f64| {
+            let mut led = inventory();
+            let mut life = life_with(&mut led, &[[1.98, 0.0, -2.0]], 3);
+            let env = sea([current, 0.0]);
+            let mut sum = 0.0;
+            for k in 0..3_200 {
+                let o = &mut life.organisms[0];
+                let x = o.position[0] + own * DT;
+                o.step_boundary_blocked = x > 2.0;
+                o.position[0] = if x > 2.0 { 1.98 } else { x };
+                o.step_vel_ms = [if x > 2.0 { own - 0.02 / DT } else { own }, 0.0, 0.0];
+                life.advance_renewal_means(&env);
+                if k >= 640 {
+                    life.refresh_renewal_speeds(&env);
+                    sum += water_renewal_rel(life.scratch_renewal_u[0]) / 2_560.0;
+                }
+            }
+            sum / water_renewal_rel(0.0)
+        };
+        let travel = water_renewal_rel(U) / water_renewal_rel(0.0);
+        let against = pay(U, 0.0);
+        assert!(
+            travel > 1.79 && against < 1.25,
+            "{against}, travel {travel}"
+        );
+        assert!((pay(0.0, U) - travel).abs() < 1e-3);
+    }
+
     #[test]
     fn edges_do_not_jump_and_the_mean_stays_valid() {
         let old = settle(300, |_| [0.003, 0.001, -0.002]);
         assert_eq!(old.n, RENEWAL_MEAN_TICKS);
         // Put back from an edge: a false 0.6 m/s that must not enter.
-        let back = RenewalMean::next(Some(&old), 1, 7, [-0.6, 0.0, 0.0], true);
-        assert_eq!(back, old);
+        let back = RenewalMean::next(Some(&old), 1, 7, [-0.6, 0.0, 0.0], Some([-1.0, 0.0]));
+        assert_eq!(back, old, "it was not moving towards that edge");
+        let back = RenewalMean::next(Some(&old), 1, 7, [-0.6, 0.0, 0.0], Some([1.0, 0.0]));
+        assert!(back.v[0].abs() < 1e-15 && back.v[1..] == old.v[1..] && back.n == old.n);
         // Into another cell: new axes, same length, at most one sample away.
         let slip = [-0.004, 0.006, 0.001];
-        let over = RenewalMean::next(Some(&old), 1, 8, slip, false);
+        let over = RenewalMean::next(Some(&old), 1, 8, slip, None);
         assert_eq!(over.cell, 8);
         assert!((over.speed_ms() - old.speed_ms()).abs() <= (norm(slip) + old.speed_ms()) / 128.0);
         // Too fast, or not a number.
-        let fast = RenewalMean::next(None, 1, 7, [3.0, 4.0, 0.0], false);
+        let fast = RenewalMean::next(None, 1, 7, [3.0, 4.0, 0.0], None);
         assert!((fast.speed_ms() - RENEWAL_SPEED_LIMIT_MS).abs() < 1e-15 && fast.is_valid());
-        let bad = RenewalMean::next(Some(&old), 1, 7, [f64::NAN, 0.0, 0.0], false);
+        let bad = RenewalMean::next(Some(&old), 1, 7, [f64::NAN, 0.0, 0.0], None);
         assert!(bad.is_valid() && bad.speed_ms() < old.speed_ms());
+        let huge = RenewalMean::next(Some(&old), 1, 8, [1e200, -1e200, 0.0], None);
+        assert!(huge.is_valid());
+        // Put back from an edge in its first tick: at rest, not at the speed of the jump.
+        let first = RenewalMean::next(None, 1, 7, [-0.6, 0.0, 0.0], Some([1.0, 0.0]));
+        assert!(first.is_valid() && first.speed_ms() == 0.0);
         assert!(!RenewalMean {
             v: [f64::NAN, 0.0, 0.0],
             ..old
