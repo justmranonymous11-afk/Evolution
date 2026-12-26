@@ -385,10 +385,42 @@ Both corrections close a way in which a stroke that goes nowhere was paid. No co
 - **What to look at in D first.** The `v21-r2` twin of 20261224 had a wave of strokes by itself: 306 bodies at tick 25,600, still 24 at 40,960 (swim score 2.30 at 40,000, away from the light), 4 at 45,056.
   Does the law hold that wave? The same question can be asked cheaper with step C from its stored world at 40,000 (about 40 minutes for three arms; not done).
 
+## 9. Four times the mutation rate, second seed (brief 5.2, seed 20261224), 2026-12-26
+- **Run.** `run-world --seed 20261224 --profile v21-r2 --mutation-rate 0.2 --until-tick 80000 --threads 1`, engine of commit f633819, 100 minutes. The normal rate is `w1_control`, whose
+  series begins at tick 40,000 (`swim_parts` were not counted then, so only the scores and the meals can be compared).
+- **Predicted** (entry 3): in one of two seeds at least 20 bodies that could bite and at least 50 eaten by tick 80,000. Seed 20261221 met it. This seed did not: at most 3 could bite, none was eaten.
+- **Measured.**
+
+| tick | bodies | living carbon, umol | muscle and nerve | strokers | could bite |
+|---|---|---|---|---|---|
+| 16,384 | 8,192 | 348,742 | 50 | 9 | 0 |
+| 20,480 | 8,192 | 367,106 | 98 | 47 | 0 |
+| 25,600 | 8,192 | 452,106 | 430 | **306** | 2 |
+| 28,672 | 8,192 | 463,292 | 411 | 257 | 2 |
+| 32,768 | 8,192 | 439,001 | 208 | 50 | 3 |
+| 36,864 | 7,566 | 249,896 | 46 | 18 | 0 |
+| 40,960 | 7,293 | 246,885 | 57 | 24 | 0 |
+| 61,440 | 6,427 | 222,379 | 156 | 14 | 0 |
+| 80,000 | 5,624 | 197,318 | 111 | 3 | 0 |
+
+| gate score at | v_ratio, mean of 8 directions | best single body | steering gain | directions with a gain | bodies tested |
+|---|---|---|---|---|---|
+| 20,000 | 0.15 | 0.31 | -0.33 mm | 2 of 8 | 4, looser group |
+| 40,000 | **2.38** | 3.38 | **-21 mm** | 0 of 8 | 27, strict group |
+| 60,000 | 0.04 | 0.62 | -0.06 mm | 4 of 8 | 32, looser group |
+| 80,000 | 0.03 | 0.43 | 0.00 mm | 4 of 8 | 32, looser group |
+
+- **Result.** A wave of swimmers rose by itself and broke. 306 of 8,192 bodies paid for strokes at tick 25,600, three times as many as at any tick of the other seed, and 50 were left at tick 32,768. The
+  strokers fell before the living carbon did (it halves between 32,768 and 36,864, a cause known from entry 4), so hunger of the whole world is not the first cause.
+- **The fastest group seen under this physics.** 2.38 times drift at tick 40,000 is close to the bar of 3. But the group steers **away** from food in all 8 directions, by 21 mm. That is not a missing sense: it is a
+  sense that works and points the wrong way for the test. The older fast worlds steered away too (`docs/PROGRESS_STATUS.md`, "Measured, not solved").
+- **Open, next.** Who were they, where in the water did they swim and which way, did swimming away pay them in the world they lived in, and what ended the wave? The stretch from tick 0 to 40,960 is being
+  computed again with stored states every 5,120 ticks (`r2_s24_wave`, same start, so the same world).
+- **Limits.** One run. It has another mutation rate than the present physics, so its scores do not count for the question.
+
 ## Running since 2026-12-25, do not repeat
-Brief 5.3 is built, filtered, reviewed and tested for selection (entry 8). Its runs from one cell (D) have not been started.
-On the cloud machine since 2026-12-26 04:11 UTC: brief 5.2 with seed 20261224 at mutation rate 0.2 on `v21-r2`, to tick 80,000. Its twin at the normal rate
-exists (`w1_control`, to tick 302,144). It is also the comparison that brief 5.3 needs. If another computer has begun the same run, finish it: equal state
-hashes at equal ticks are a test of the machines.
+On the cloud machine since 2026-12-26 06:57 UTC: brief 5.3, step D (entry 8d has the commands and the marks, which stand as written there): `v21-r3` at rate 0.2 from one cell to tick 80,000,
+seeds 20261221 and 20261224.
+On the cloud machine since 2026-12-26 07:05 UTC: `r2_s24_wave` (entry 9).
 
 Free for another computer: brief 5.2 with seed 20261222 (both rates, to tick 80,000).
