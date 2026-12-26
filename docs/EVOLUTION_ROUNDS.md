@@ -481,6 +481,8 @@ faster than they swim. In A and B the turns in the whole world agree with the te
 | 20261221 at 40,000, all 6,736 | +7.6 (0.7) | -5.1 (0.5) | +1.9 (0.5) | +3.1 (0.5) | +2.2 (0.5) | -0.9 (0.4) | +2.8 (0.5) |
 | the same, mid-water with muscle, 857 | **+30.8** (2.6) | -17.4 (1.7) | +0.7 (1.4) | +2.5 (1.4) | +0.8 (1.3) | -3.2 (1.2) | +1.6 (1.4) |
 | the same, on the bed with a gut, 1,759 | -0.2 (0.6) | -0.1 (0.6) | +4.6 (0.9) | +6.8 (1.1) | +6.5 (0.9) | 0.0 (0.6) | +6.7 (1.0) |
+| 20261224 at 40,000 (group B's world), all 6,685 | +25.5 (1.0) | -23.6 (0.9) | +2.1 (0.5) | +1.9 (0.6) | +2.0 (0.5) | +2.5 (0.4) | +2.6 (0.5) |
+| the same, mid-water with muscle, 2,223 | **+47.0** (2.4) | -31.7 (1.6) | +0.5 (1.1) | +3.3 (1.1) | +2.3 (1.2) | +1.4 (1.1) | +3.1 (1.1) |
 | 20261128 at 200,000, all 4,637 | +12.4 (0.6) | -14.2 (0.6) | +2.1 (0.5) | +2.2 (0.5) | +0.9 (0.4) | +1.5 (0.4) | +2.4 (0.5) |
 | the same, those that could bite, 115 | -0.5 (2.4) | -0.1 (2.0) | -2.1 (2.6) | +0.8 (3.0) | -0.4 (2.5) | -6.0 (3.2) | +1.3 (3.3) |
 
@@ -540,7 +542,7 @@ gives a direction the +10 % that would show against the luck of families within 
   for moving, in any direction, and not for steering.
 - Also weighed: hunters (no gain from the nearest body, which is 0.1 m away; what they eat is mostly their own young, brief 5.4); fair birth order and several runs for each arm (less noise, but no reason to steer; needed for every later run from one cell).
 
-**Limits.** Three worlds at the fast mutation rate; the payment of B is one family. The aims were tested for 32 s of life, in two worlds, on bodies carried by hand. The book of the lumps does not take the lumps out of the even rain
+**Limits.** Three worlds at the fast mutation rate; the payment of B is one family. The aims were tested for 32 s of life, in three worlds, on bodies carried by hand; the 32 swimmers of B's world alone are too few to see anything below 20 %. The book of the lumps does not take the lumps out of the even rain
 and does not let its bodies die. The steering tests with weight are single bodies in still water; the whole world agrees with them in A and B only.
 
 ## Running since 2026-12-25, do not repeat
