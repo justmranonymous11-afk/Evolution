@@ -4,9 +4,12 @@ import { type GL, Program, Target } from './gl'
 
 const WIDTH = 32
 const HEIGHT = 18
-/** Display-linear level given to the median, and the most the brightest parts may reach. */
+/** Display-linear level given to the median, and the most the brightest parts may reach. The brightest of
+ * the air above the sea is the star's own path on the water, which is brighter than any film can hold. */
 const MIDDLE = 0.20
 const BRIGHT = 0.46
+const PART_UNDER_WATER = 0.99
+const PART_IN_THE_AIR = 0.90
 
 export class Meter {
   /** Exposure that suits the last picture read back; 0 before the first. */
@@ -16,6 +19,8 @@ export class Meter {
   private readonly target: Target
   /** Reading on its way: a fresh buffer each time, since reusing one defeats the driver's fast path. */
   private flight: { fence: WebGLSync; store: WebGLBuffer } | null = null
+  /** The eye is in the air: the glare of the star on the sea may burn out. */
+  glare = false
   private readonly values = new Float32Array(WIDTH * HEIGHT * 4)
 
   constructor(gl: GL) {
@@ -29,12 +34,20 @@ export class Meter {
     return this.flight !== null
   }
 
+  /** Read a picture and wait for the answer: for the first one of a place, before anybody has seen it. */
+  read(source: WebGLTexture, fill: () => void): number {
+    const { gl } = this
+    this.reset()
+    this.draw(source, fill)
+    gl.readPixels(0, 0, WIDTH, HEIGHT, gl.RGBA, gl.FLOAT, this.values)
+    this.judge()
+    return this.wanted
+  }
+
   start(source: WebGLTexture, fill: () => void): void {
     if (this.flight) return
     const { gl } = this
-    this.target.bind()
-    this.program.use().texture('uSource', 0, gl.TEXTURE_2D, source)
-    fill()
+    this.draw(source, fill)
     const store = gl.createBuffer()
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, store)
     gl.bufferData(gl.PIXEL_PACK_BUFFER, this.values.byteLength, gl.STREAM_READ)
@@ -66,15 +79,25 @@ export class Meter {
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
     gl.deleteSync(fence)
     gl.deleteBuffer(store)
-    this.wanted = exposureFor(this.values.filter((_, i) => i % 4 === 0))
+    this.judge()
     return true
+  }
+
+  private draw(source: WebGLTexture, fill: () => void): void {
+    this.target.bind()
+    this.program.use().texture('uSource', 0, this.gl.TEXTURE_2D, source)
+    fill()
+  }
+
+  private judge(): void {
+    this.wanted = exposureFor(this.values.filter((_, i) => i % 4 === 0), this.glare ? PART_IN_THE_AIR : PART_UNDER_WATER)
   }
 }
 
 /** Median to a middle tone, unless that would burn out a few small bright bodies. */
-export function exposureFor(luminance: Float32Array): number {
+export function exposureFor(luminance: Float32Array, part = PART_UNDER_WATER): number {
   const sorted = luminance.filter((v) => v > 0).sort()
   if (sorted.length === 0) return 0
   const at = (q: number): number => sorted[Math.floor(q * (sorted.length - 1))]
-  return clamp(Math.min(MIDDLE / at(0.5), BRIGHT / at(0.99)), 0.005, 60)
+  return clamp(Math.min(MIDDLE / at(0.5), BRIGHT / at(part)), 0.005, 60)
 }

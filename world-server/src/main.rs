@@ -41,7 +41,7 @@ use world_server::{
     globe::Globe,
     history::{pack, unpack, Change, History, Trace},
     jobs::{self, Gate, Stop},
-    people::{self, Answer, Author, Collection, Here, Note, People},
+    people::{self, Answer, Author, By, Collection, Here, Note, People},
     question,
     record::{self, Bodies, LineAsk, Origin, Recorder, Records, Rows},
     refusal::{Refusal, Why},
@@ -499,7 +499,7 @@ async fn activate(s: Arc<App>, name: String, body: Bytes, owner: bool) -> Result
         });
         *slot = Some(Arc::new(QaWorld {
             name: entry.name,
-            origin: Origin::new(w.seed, &state_blake3, w.tick, SystemTime::now()).into(),
+            origin: Origin::new(QA_WORLD, w.seed, &state_blake3, w.tick, SystemTime::now()).into(),
             state_blake3,
             view: Arc::new(View::new(w, epoch)),
         }));
@@ -729,7 +729,8 @@ async fn organism_detail(
         "genome_hash": format!("{:016x}", org.genome_hash()),
         "own_speed_mm_s": org.active_speed_ms * 1000.0,
         "drift_speed_mm_s": org.drift_speed_ms * 1000.0,
-        "holds_bed": org.sessile_anchored
+        "holds_bed": org.sessile_anchored,
+        "gut_fill": org.gut_fill
     })))
 }
 
@@ -973,13 +974,45 @@ async fn logged<T: Send + 'static>(
 }
 
 /// 201 when something new was stored.
+fn stored((new, answer): (bool, Value)) -> Response {
+    let status = if new { StatusCode::CREATED } else { StatusCode::OK };
+    (status, Json(answer)).into_response()
+}
+
+/// Who writes to `address`, and under which id of theirs.
+fn writer(headers: &HeaderMap, address: &str, body: &Bytes) -> Result<By, Refusal> {
+    By::of(author(headers)?, address, sent(body)?)
+}
+
+/// Stores something once, however often the same request comes. A request that was stored keeps its first
+/// answer, so nothing that has changed since then can refuse it: not a limit, not an end of its world.
+fn once(s: &App, by: By, f: impl FnOnce() -> Result<people::Reply, Refusal>) -> people::Reply {
+    let again = || s.people.again(&by);
+    let refusal = match again()? {
+        Ok(Some(first)) => return Ok(Ok((false, first))),
+        Err(refusal) => return Ok(Err(refusal)),
+        Ok(None) => match f() {
+            Ok(reply) => match reply? {
+                Ok(stored) => return Ok(Ok(stored)),
+                Err(refusal) => refusal,
+            },
+            Err(refusal) => refusal,
+        },
+    };
+    // The same request may have been stored meanwhile, and that is why this one was refused.
+    Ok(match again()? {
+        Ok(Some(first)) => Ok((false, first)),
+        _ => Err(refusal),
+    })
+}
+
+/// The same for a request that names nothing but its world.
 async fn added(
     s: Arc<App>,
-    f: impl FnOnce(&App) -> people::Reply + Send + 'static,
+    by: By,
+    f: impl FnOnce(&App) -> Result<people::Reply, Refusal> + Send + 'static,
 ) -> Result<Response, Refusal> {
-    let (new, answer) = logged(s, f).await?;
-    let status = if new { StatusCode::CREATED } else { StatusCode::OK };
-    Ok((status, Json(answer)).into_response())
+    logged(s, move |s| once(s, by, || f(s))).await.map(stored)
 }
 
 /// What everybody sends who writes about a world, and what they add to it.
@@ -1007,7 +1040,7 @@ struct LookBody {
 async fn look(State(s): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Result<Response, Refusal> {
     let by = author(&headers)?;
     let (seen, look) = Sent::<LookBody>::read(&s, &body)?;
-    added(s, move |s| s.people.look(&seen.here(), &by, &look.visit, look.cell)).await
+    logged(s, move |s| s.people.look(&seen.here(), &by, &look.visit, look.cell)).await.map(stored)
 }
 
 async fn looks(
@@ -1036,23 +1069,26 @@ struct WatchBody {
 }
 
 async fn open_watch(State(s): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Result<Response, Refusal> {
-    let by = author(&headers)?;
-    let (seen, watch) = Sent::<WatchBody>::read(&s, &body)?;
-    added(s, move |s| {
-        let opened = s.people.open_watch(&seen.here(), &by, watch.cell)?;
-        Ok(opened.map(|(new, mut answer)| {
-            let end = Instant::now() + WATCH_READY;
-            let begin = answer["seq"].as_u64().and_then(|seq| s.people.watch_begins(seq, WATCH_READY));
-            answer["begin_from_tick"] = begin.into();
+    let by = writer(&headers, "/api/watches", &body)?;
+    let opened = logged(s, move |s| {
+        let end = Instant::now() + WATCH_READY;
+        let opened = once(s, by, || {
+            let (seen, watch) = Sent::<WatchBody>::read(s, &body)?;
+            Ok(s.people.open_watch(&seen.here(), by, watch.cell))
+        })?;
+        Ok(opened.map(|(new, answer)| {
+            let answer = s.people.with_begin(&by, answer, WATCH_READY);
             // The next picture this visitor asks for must not be older than the way.
-            let shown = |slot: &Slot| begin.is_none_or(|begin| slot.read().tick >= begin);
-            while seen.slot.as_deref().is_some_and(|slot| !slot.is_stopped() && !shown(slot)) && Instant::now() < end {
+            let world = answer["world"].as_u64().and_then(|id| s.seen(id as u32, None).ok());
+            let slot = world.as_ref().and_then(|w| w.slot.as_deref());
+            let shown = |slot: &Slot| answer["begin_from_tick"].as_u64().is_none_or(|begin| slot.read().tick >= begin);
+            while slot.is_some_and(|slot| !slot.is_stopped() && !shown(slot)) && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(10));
             }
             (new, answer)
         }))
-    })
-    .await
+    });
+    opened.await.map(stored)
 }
 
 #[derive(Deserialize)]
@@ -1074,7 +1110,8 @@ async fn answer_watch(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refusal> {
-    let (by, seq) = (author(&headers)?, number("seq", &seq, 1, record::ID_MAX)?);
+    let seq = number("seq", &seq, 1, record::ID_MAX)?;
+    let by = writer(&headers, &format!("/api/watch/{seq}/answer"), &body)?;
     let body: AnswerBody = sent(&body)?;
     let answer = Answer {
         words: written(None, &body.text, &body.signed)?,
@@ -1082,18 +1119,18 @@ async fn answer_watch(
         from_tick: body.from_tick,
         to_tick: body.to_tick,
     };
-    added(s, move |s| {
+    added(s, by, move |s| {
         let worlds: Vec<(u32, Arc<View>)> = {
             let slots = s.worlds.read().unwrap_or_else(|e| e.into_inner());
             slots.iter().map(|(id, slot)| (*id, slot.read())).collect()
         };
-        s.people.answer_watch(&by, seq, &answer, &s.records, |key, first| {
+        Ok(s.people.answer_watch(by, seq, &answer, &s.records, |key, first| {
             let is = |id: u32| s.records.origin(id).is_some_and(|o| o.key == key);
             let all = || worlds.iter().filter(|w| is(w.0));
-            // Copies made at the same tick have the same key.
+            // In a record from before the key held the number of a copy, two copies can have the same.
             let found = all().find(|w| Some(w.0) == first).or_else(|| all().next());
             found.map(|(id, view)| (*id, &**view))
-        })
+        }))
     })
     .await
 }
@@ -1129,10 +1166,13 @@ struct KeepBody {
 }
 
 async fn keep(State(s): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Result<Response, Refusal> {
-    let by = author(&headers)?;
-    let (seen, kept) = Sent::<KeepBody>::read(&s, &body)?;
-    let words = written(kept.name.as_deref(), &kept.text, &kept.signed)?;
-    added(s, move |s| s.people.keep(&seen.here(), &by, kept.organism, words.as_ref(), &s.records)).await
+    let by = writer(&headers, "/api/specimens", &body)?;
+    added(s, by, move |s| {
+        let (seen, kept) = Sent::<KeepBody>::read(s, &body)?;
+        let words = written(kept.name.as_deref(), &kept.text, &kept.signed)?;
+        Ok(s.people.keep(&seen.here(), by, kept.organism, words.as_ref(), &s.records))
+    })
+    .await
 }
 
 async fn specimens(
@@ -1188,19 +1228,22 @@ struct NoteBody {
 }
 
 async fn note(State(s): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Result<Response, Refusal> {
-    let by = author(&headers)?;
-    let (seen, body) = Sent::<NoteBody>::read(&s, &body)?;
-    if body.text.as_deref().is_none_or(|t| t.trim().is_empty()) {
-        return Err(Refusal::parameter("text", "it is empty"));
-    }
-    let note = Note {
-        tick: body.tick,
-        cell: body.cell,
-        organism: body.organism,
-        about_seq: body.about_seq,
-        words: written(None, &body.text, &body.signed)?,
-    };
-    added(s, move |s| s.people.note(&seen.here(), &by, &note, &s.records)).await
+    let by = writer(&headers, "/api/notes", &body)?;
+    added(s, by, move |s| {
+        let (seen, body) = Sent::<NoteBody>::read(s, &body)?;
+        if body.text.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            return Err(Refusal::parameter("text", "it is empty"));
+        }
+        let note = Note {
+            tick: body.tick,
+            cell: body.cell,
+            organism: body.organism,
+            about_seq: body.about_seq,
+            words: written(None, &body.text, &body.signed)?,
+        };
+        Ok(s.people.note(&seen.here(), by, &note, &s.records))
+    })
+    .await
 }
 
 async fn log(

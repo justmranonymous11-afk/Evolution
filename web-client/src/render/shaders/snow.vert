@@ -26,11 +26,15 @@ void main() {
   float drawn = clamp(px, 0.8, 14.0);
   gl_PointSize = 2.0 * drawn + 1.0;
   float dim = sq(size / max(drawn * z * uLens.w, 1e-9));
-  if (r > uWorld.x + uWorld.y || z < 0.06 * focus) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }
+  float near = smoothstep(0.30, 0.50, z / max(focus, 1e-6)); // one right before the lens would only be a blur
+  if (r > uWorld.x + uWorld.y || near <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }
   Light l = lightAt(up, r);
   vec3 lamp = vec3(uLamp.x) * sq(focus / max(length(rel), 0.3 * focus)) * waterTransmittance(length(rel));
   float mu = dot(normalize(rel), l.dir);
   float phase = 0.05 + 0.35 * pow(sat(mu * 0.5 + 0.5), 6.0);
-  vLight = (l.beam * phase + l.ambient * 0.08 + lamp * 0.07) * waterTransmittance(length(rel)) * min(dim, 1.0) * edge * 0.7;
-  vSoft = clamp(1.5 / drawn, 0.05, 1.0);
+  vLight = (l.beam * phase + l.ambient * 0.08 + lamp * 0.07) * waterTransmittance(length(rel)) * min(dim, 1.0) * edge * near * 0.7;
+  // Spread over a disc a particle is dim and soft, however long the exposure is.
+  float shown = uLens.z * max(vLight.r, max(vLight.g, vLight.b));
+  vLight *= min(1.0, mix(0.6, 0.10, smoothstep(1.5, 7.0, drawn)) / max(shown, 1e-9));
+  vSoft = clamp(1.5 / drawn, 0.5, 1.0);
 }

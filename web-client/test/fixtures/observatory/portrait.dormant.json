@@ -1,2 +1,2 @@
 {"_fixture":{"address":"GET /api/portrait/{world}/{tick}/{id}","status":200,"source":"run_web2/w.sqlite","world":0,"tick":40960,"made":null},
-"answer":{"world":0,"world_key":"211fa1650a6f6237","tick":40960,"id":90335,"state":"dormant","cell":1644,"generation":59,"genome_hash":"15be6f29ab7e2784","pigment_nm":684,"nodes":null,"body":null}}
+"answer":{"world":0,"world_key":"211fa1650a6f6237","tick":40960,"id":90335,"state":"dormant","cell":1644,"generation":59,"genome_hash":"15be6f29ab7e2784","birth_genes":"recorded","pigment_nm":684,"nodes":null,"body":null}}

@@ -22,18 +22,18 @@ export const CLOUD = {
   CALM: 5,
   /** Repeats and shares of the masses, of two sizes of wisp and of the small puffs. */
   MASS_TILE: 40,
-  MASS: 0.50,
+  MASS: 0.28,
   WISP_TILE: 26,
-  WISP: 0.31,
+  WISP: 0.34,
   STRAND_TILE: 13,
-  STRAND: 0.15,
+  STRAND: 0.24,
   PUFF_TILE: 9,
-  PUFF: 0.17,
+  PUFF: 0.20,
   /** Log-normal spread of the depth inside a cell: thin haze is even, thick cloud is broken. */
-  EVEN: 0.20,
-  BROKEN: 0.55,
+  EVEN: 0.25,
+  BROKEN: 0.75,
   /** Standard deviations at which the pattern levels off. */
-  LEVEL: 2.4,
+  LEVEL: 1.5,
 } as const
 
 /** Three independent values around zero at `p`. */
@@ -124,7 +124,7 @@ export function drawnTau(s: CloudSamples, b: CloudBalance, lumps: Float32Array, 
 
 /**
  * Level and gain per cell with which the drawn clouds have the streamed optical depth `tau` as
- * their mean over each cell. `lumps` and `frayed` are given at every sample point; `from` is an
+ * their mean over each cell and over the planet. `lumps` and `frayed` are given at every sample point; `from` is an
  * earlier balance to start with.
  */
 export function balanceClouds(
@@ -154,5 +154,12 @@ export function balanceClouds(
       lift[c] = Math.min(MOST, Math.max(LEAST, lift[c] + Math.log(Math.max(tau[c], 1e-3) * area[c] / sum[c])))
     }
   }
+  // A few cells reach the limits of the gain. The others make up for them, so the planet keeps its cloud.
+  let streamed = 0
+  let shown = 0
+  for (let c = 0; c < cells; c++) streamed += tau[c] * area[c]
+  for (let i = 0; i < points; i++) shown += drawn[i] * Math.exp(spreadOut(s, lift, i))
+  const rest = Math.log(streamed / Math.max(shown, 1e-9))
+  for (let c = 0; c < cells; c++) lift[c] += rest
   return { centre, spread, lift }
 }

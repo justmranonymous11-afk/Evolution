@@ -23,10 +23,11 @@ pub const MOST: usize = 32;
 /// Numbers in one stored point.
 const COLUMNS: usize = 7;
 
-/// The choice that anybody can repeat from the number of the log entry and the tick: a place among
-/// `candidates`, counted from 0 by rising id.
-pub fn draw(seq: u64, tick: u64, candidates: usize) -> (u64, usize) {
-    let value = protocol::draw(seq, tick, 0, 0);
+/// The choice that anybody can repeat once the secret of its day is in the log: a place among
+/// `candidates`, counted from 0 by rising id. The value is the first 16 hex digits of a hash.
+pub fn draw(secret: &str, seq: u64, tick: u64, candidates: usize) -> (u64, usize) {
+    let hash = blake3::hash(format!("{secret}|{seq}|{tick}").as_bytes());
+    let value = hash.as_bytes()[..8].iter().fold(0, |value, &b| value << 8 | u64::from(b));
     (value, (value % candidates.max(1) as u64) as usize)
 }
 
@@ -412,7 +413,11 @@ mod tests {
     #[test]
     fn everybody_gets_the_same_body_for_a_number_and_a_tick() {
         // The first example of the contract.
-        assert_eq!(draw(464, 40_960, 8192), (0xe453_cf2b_4dc7_771a, 5914));
-        assert_eq!(draw(1, 1, 1).1, 0);
+        let secret = blake3::hash(b"example secret").to_hex();
+        let (value, index) = draw(&secret, 464, 40_960, 8192);
+        let hash = blake3::hash(format!("{secret}|464|40960").as_bytes()).to_hex();
+        assert_eq!(format!("{value:016x}"), hash[..16]);
+        assert_eq!(index as u64, value % 8192);
+        assert_eq!(draw(&secret, 1, 1, 1).1, 0);
     }
 }

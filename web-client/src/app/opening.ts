@@ -7,6 +7,7 @@ import { bodyLength } from '../hud/diagram'
 import { button, find } from '../hud/dom'
 import { ask, type OrganismDetail, organism } from '../net/api'
 import type { Answer } from '../net/contract'
+import { marks } from '../net/people'
 import type { Sheets } from '../sheets/host'
 import type { Shell } from './host'
 import { CELL_VIEW_M, type Observatory } from './observatory'
@@ -140,7 +141,7 @@ export class Opening {
     if (!this.choice) return
     // The bodies there are streamed from now on, so the way ends at one that is alive.
     app.window.held = this.choice.cell
-    this.descend = button('Go down to one of them', () => {}, { class: 'main', id: 'go-down' })
+    this.descend = button('Go down to a living body', () => {}, { class: 'main', id: 'go-down' })
     // A click made by a key has no count of clicks.
     this.descend.addEventListener('click', (e) => void this.goDown(e.detail === 0))
     const free = document.activeElement === document.body || document.activeElement === null || document.activeElement === find('scene')
@@ -241,6 +242,8 @@ export class Opening {
     this.touches = app.nav?.touches ?? 0
     this.moves = app.moves
     this.shell.choice = choice
+    const key = this.shell.world.value?.key
+    if (key && this.shell.mayStore) marks.add(key, choice.id, 'followed')
     const id = BigInt(choice.id)
     const lost = this.first
     const first = [...(lost ? [() => anotherWords(lost.state)] : []), ...(choice.day ? [] : [() => AT_NIGHT])]
@@ -253,14 +256,19 @@ export class Opening {
       ...first.map((text, i): Cue => ({ at: AFTER.body + i * LATER_MS, text })),
       {
         at: AFTER.body + later, text: body,
-        with: () => this.offers.append(button('Why this one?', () => this.shell.open('why', { id: choice.id, cell: choice.cell }), { class: 'plain', id: 'why-this-one' })),
+        with: () => {
+          // Others may lie beside it: the words get something to point to.
+          app.meant = id
+          app.wake()
+          this.offers.append(button('Why this body?', () => this.shell.open('why', { id: choice.id, cell: choice.cell }), { class: 'plain', id: 'why-this-one' }))
+        },
       },
       { at: AFTER.time + later, text: () => timeLine(app.now.tick.value, this.detail?.birth_tick ?? null, app.clock.ticksPerSecond) },
       { at: AFTER.visits + later, text: () => visitsLine(this.visits) },
       {
         at: AFTER.line + later, text: () => lineLine(this.steps),
         with: () => {
-          if (this.sheets.line) this.offers.append(button('Follow it back', () => this.shell.open('line', { id: choice.id }), { class: 'main', id: 'follow-back', 'aria-keyshortcuts': 'L' }))
+          if (this.sheets.line) this.offers.append(button('Follow its line back', () => this.shell.open('line', { id: choice.id }), { class: 'main', id: 'follow-back', 'aria-keyshortcuts': 'L' }))
         },
       },
       { at: AFTER.acts + later, text: () => null },
@@ -287,7 +295,7 @@ export class Opening {
     void ask('GET /api/fate/{world}/{id}', { world: app.world.id, id: choice.id }).then((r) => {
       if (r.ok && r.value.state !== 'awake' && this.choice === choice && !this.elsewhere) this.say(goneWords(choice.id, r.value))
     })
-    this.onward = button('Go to another one', () => void this.another(), { class: 'main', id: 'go-to-another' })
+    this.onward = button('Go to another body', () => void this.another(), { class: 'main', id: 'go-to-another' })
     offers.replaceChildren(this.onward)
   }
 

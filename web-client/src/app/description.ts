@@ -22,6 +22,8 @@ export interface InWords {
   /** Bodies in the picture with their number of parts. */
   inView: { id: number; parts: number; away: number }[]
   lamp: boolean
+  /** How much longer the picture is exposed than one of level ground at noon under a clear sky. */
+  longer: number
   /** Bodies in the picture that moved more than a tenth of their length in the last second of the world, and of how many it is known. */
   moved: Moved | null
 }
@@ -31,7 +33,13 @@ const celsius = (k: number): string => `${(k - 273.15).toFixed(1)} \u00b0C`
 export function lightWords(height: number, lamp: boolean): string {
   const deg = Math.round((Math.asin(Math.min(1, Math.max(-1, height))) * 180) / Math.PI)
   const star = deg > 0 ? `The star stands ${deg}\u00b0 above the horizon.` : `It is night; the star is ${-deg}\u00b0 below the horizon.`
-  return lamp ? `${star} The lamp is on. It is ours and does not touch the world.` : star
+  return lamp ? `${star} The lamp is on. It belongs to the camera and does not touch the world.` : star
+}
+
+/** Every place is exposed for its own light, so a dark one does not look dark: the words say it. */
+export function exposureWords(longer: number): string | null {
+  if (longer >= 1.5) return `The picture is exposed ${longer < 9.5 ? longer.toFixed(longer < 2.95 ? 1 : 0) : count(Number(longer.toPrecision(2)))} times longer than land at noon would need.`
+  return longer <= 1 / 1.5 ? `The picture is exposed ${(1 / longer).toFixed(1)} times shorter than land at noon would need.` : null
 }
 
 export function movedWords({ moved, of }: Moved, inView: number): string {
@@ -57,6 +65,8 @@ export function describe(v: InWords): string[] {
   out.push(depth > 0 ? `Place ${count(cell)}, sea bed under ${formatLength(depth)} of water.` : `Place ${count(cell)}, land ${formatLength(-depth)} above the sea.`)
   out.push(`${celsius(f.temperatureK[cell])}. ${depth > 0 ? `Current ${(100 * pair(f.currentMs)).toFixed(0)} cm/s` : `Wind ${pair(f.windMs).toFixed(1)} m/s`}.`)
   out.push(lightWords(dot(cellGrid().body[cell].up, v.subsolar), v.lamp))
+  const exposed = exposureWords(v.longer)
+  if (exposed) out.push(exposed)
   if (v.bodies !== null) out.push(v.bodies === 0 ? 'Nobody is awake in this place.' : `${count(v.bodies)} ${v.bodies === 1 ? 'body is' : 'bodies are'} awake in this place.`)
   if (v.inView.length > 0) {
     const near = v.inView.reduce((a, b) => a.away < b.away ? a : b)

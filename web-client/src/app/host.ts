@@ -21,7 +21,7 @@ import { BODY_VIEW_M, CELL_VIEW_M, type Observatory } from './observatory'
 import { LivePicture } from './picture'
 import { awakeInTheDark, findSite, type Site, type SiteKind } from './sites'
 import { type Choice, medianParts, whySheet } from './why'
-import { LIVING_WORLD, preparedLine, preparedRows } from './words'
+import { AT_A_VENT, LIVING_WORLD, preparedLine, preparedRows } from './words'
 
 type Prepared = Answer<'GET /api/prepared'>
 type Looks = Answer<'GET /api/looks/{world}'>
@@ -47,7 +47,7 @@ export class Shell implements Host {
   readonly picture: LivePicture
   readonly shortcuts: Keys
   readonly sheetFrame: SheetFrame
-  /** The body the opening went down to, for "Why this one?". */
+  /** The body the opening went down to, for "Why this body?". */
   choice: Choice | null = null
   /** The interface is up; before that only the opening speaks. */
   ready = false
@@ -197,7 +197,7 @@ export class Shell implements Host {
       })
     } else if (name === 'why') {
       this.show({
-        name, title: 'Why this one?', size: 32, place: null,
+        name, title: 'Why this body?', size: 32, place: null,
         mount: (root) => {
           root.classList.add('words')
           whySheet(root, this.choice, this.app.census && medianParts(this.app.census))
@@ -343,7 +343,7 @@ export class Shell implements Host {
       planet, subsolar: app.subsolar(), radiusM: app.world.radiusM, dir: view.dir, distanceM: view.distance, close,
       tick: app.now.drawn.value,
       bodies: close ? app.cellBodies(view.dir) : app.vitals.held?.living ?? app.census?.population ?? null,
-      inView, lamp: app.renderer?.lampOn === true && close,
+      inView, lamp: app.renderer?.lampOn === true && close, longer: app.renderer?.longer ?? 1,
       moved: app.recorder.moved(inView.map((b) => BigInt(b.id)), 32),
     })
     this.show({
@@ -474,18 +474,18 @@ export class Shell implements Host {
       return
     }
     const awake = (n: number): string => n === 0 ? 'nobody awake here' : `${n.toLocaleString('en')} ${n === 1 ? 'body' : 'bodies'} awake`
-    const row = (title: string, to: SiteKind, missing: string): PlaceRow => {
+    const row = (title: string, to: SiteKind, missing: string, words = ''): PlaceRow => {
       const s = this.site(to)
       if (!s) return { title, detail: missing, go: null }
       const height = `${formatLength(Math.abs(s.depthM))} ${s.depthM >= 0 ? 'down' : 'above the sea'}`
-      return { title, detail: `${height}, ${awake(s.bodies)}`, go: () => this.goFrom({ to: 'place', cell: s.cell }) }
+      return { title, detail: `${height}, ${awake(s.bodies)}`, go: () => this.goFrom({ to: 'place', cell: s.cell }, words) }
     }
     const rows: PlaceRow[] = [
       ...back,
       { title: 'Whole planet', detail: awake(this.app.vitals.held?.living ?? census.population), go: () => this.goFrom({ to: 'planet' }) },
-      { title: 'The edge of night', detail: `${awake(awakeInTheDark(census, this.app.subsolar()))} in the dark`, go: () => this.goFrom({ to: 'night_edge' }) },
+      { title: 'The edge of night', detail: `${awake(awakeInTheDark(census, this.app.subsolar()))} on the night side`, go: () => this.goFrom({ to: 'night_edge' }) },
       row('Sunlit water', 'sunlit_water', 'no shallow water in daylight now'),
-      row('The vents', 'vents', 'no vent under water now'),
+      row('The vents', 'vents', 'no vent under water now', AT_A_VENT),
       row('The shore', 'shore', 'no shore at this sea level'),
       ...(this.looks ? [row('A place nobody has looked at', 'unseen', 'every populated place has been looked at')] : []),
     ]
@@ -499,11 +499,12 @@ export class Shell implements Host {
     this.app.hud.places.set(groups)
   }
 
-  private goFrom(target: Target): void {
+  private goFrom(target: Target, words = ''): void {
     this.sheetFrame.closeAll()
-    // The list folds away among bodies; the keys of the picture are what is needed next.
+    this.app.hud.leavePlaces()
+    // The keys of the picture are what is needed next.
     find('scene').focus({ preventScroll: true })
-    void this.go(target)
+    void this.go(target).then((landing) => { if (landing === 'arrived' && words !== '') this.app.hud.narration.say(words) })
   }
 
   private toLiving(): void {

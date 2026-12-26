@@ -3,7 +3,9 @@ import type { Line, StopAt } from '../../src/sheets/line_model'
 import {
   depthAt, endWords, FASTEST, followWords, joined, noBodies, Run, stepAt, stopsOf, stopWords, storedBodyLabel, threadOf, tickAt,
 } from '../../src/sheets/line_model'
+import { GENES_UNKNOWN } from '../../src/net/contract'
 import { CUTS_PER_S } from '../../src/sheets/host'
+import { lineTable } from '../../src/sheets/line'
 import cut from './data/line_continued.json'
 import zero from './data/line_from_zero.json'
 import dormant from '../fixtures/observatory/line.dormant_step.json'
@@ -70,10 +72,22 @@ describe('what is said', () => {
     expect(stopWords(s, l)[1]).toMatch(/^It was in place [\d,]+\. Dormant here\. There is no body to show\.$/)
     expect(stopWords(s, l)[0]).not.toContain('{parts}')
   })
+  it('calls genes that are not known not known', () => {
+    const l = real(cut)
+    const [, own, older] = stopsOf(l)
+    const lost = { ...l, steps: l.steps.map((s, i) => i === older.step ? { ...s, genome_hash: null, birth_genes: 'unknown' as const } : s) }
+    expect(stopWords(older, lost).at(-1)).toBe(GENES_UNKNOWN)
+    expect(stopWords(older, l)).not.toContain(GENES_UNKNOWN)
+    expect(stopWords(own, lost)).not.toContain(GENES_UNKNOWN)
+    const t = lineTable(lost)
+    const at = t.columns.indexOf('Genes at birth')
+    expect(older.step).toBeGreaterThan(own.step)
+    expect([t.rows[own.step][at], t.rows[older.step][at]]).toEqual([l.steps[0].genome_hash?.slice(0, 8), 'not known'])
+  })
   it('has the three honest ends', () => {
     expect(endWords(line(founder))[0]).toMatch(/^Organism [\d,]+, tick \{tick\}\. One of \{founders\} single cells placed here by people\.$/)
     expect(endWords(line(founder))[1]).toBe('The line starts here.')
-    expect(endWords(line(record)).join(' ')).toBe('The record of this world starts at tick {tick}. {steps} back are recorded. There were more: it is generation {generation}.')
+    expect(endWords(line(record)).join(' ')).toBe(`The record of this world starts at tick {tick}. {steps} back are recorded. There were more: organism ${line(record).id.toLocaleString('en')} is generation {generation}.`)
     expect(endWords(line(vent))).toEqual(['This cell formed at a vent at tick {tick}, from chemicals, when nothing else was alive.'])
     expect(endWords(line(page1))).toEqual([])
   })

@@ -46,6 +46,7 @@ export class Narration {
   clear(): void {
     this.stop()
     this.hide()
+    setText(this.spoken, '')
   }
 
   private hide(): void {

@@ -164,7 +164,7 @@ describe('the choice of the opening', () => {
     const choice = { id: 1, cell: 7, parts: 13, day: true, rich: true }
     expect(whyWords(choice, 4)).toEqual([
       'The page chose the patch of sea bed with the most large bodies of different builds close together, in shallow, sunlit, level water, and there the body with the most parts.',
-      'It is not typical: half of all living bodies have 4 parts or fewer.',
+      'The chosen body is not typical: half of all living bodies have 4 parts or fewer.',
     ])
     expect(whyWords({ ...choice, rich: false }, null)[0]).toContain('No living body has six parts or more.')
     const night = whyWords({ ...choice, day: false }, null)

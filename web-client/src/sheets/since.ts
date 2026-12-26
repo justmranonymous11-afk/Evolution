@@ -8,12 +8,12 @@ import type { Records } from '../net/records'
 import { figure } from './figure'
 import type { WorldRef } from './host'
 import { drawnOf, mostDeaths, type Said, type Since, sinceWords, STILL_KEPT } from './since_model'
-import { waiting } from './states'
+import { failed, waiting } from './states'
 import { counted, n, replaced, spanOf } from './words'
 
 /**
  * Fills `root`, or leaves it empty: on a first visit, and while the server has no answer, there is no
- * such block at all.
+ * such block at all. A record that is away is said.
  */
 export async function showSince(root: HTMLElement, world: WorldRef, from: Seen | null, marks: Marks, source: Records, signal: AbortSignal, now = Date.now()): Promise<void> {
   if (from === null || world.key === null) return
@@ -26,6 +26,10 @@ export async function showSince(root: HTMLElement, world: WorldRef, from: Seen |
   if (got.state === 'refused' && got.refusal.code !== 'offline') {
     const text = got.refusal.text_key === 'world_restarted' && marks.keptAny ? `${got.refusal.text} ${STILL_KEPT}` : got.refusal.text
     root.replaceChildren(heading, make('p', { class: 'lead' }, text))
+    return
+  }
+  if (got.state === 'refused') {
+    root.replaceChildren(heading, failed(got.refusal.text, () => { showSince(root, world, from, marks, source, signal).catch(() => {}) }))
     return
   }
   if (got.state !== 'answered') {

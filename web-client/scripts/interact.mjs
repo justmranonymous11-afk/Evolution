@@ -1,12 +1,13 @@
 // Works a running observatory with a real mouse and keyboard and fails if it does not answer as it should.
 //
 //   node scripts/interact.mjs [--url http://127.0.0.1:4173] [--world 0] [--size 1280x720] [--pixels 0.4] [--plain]
-//                             [--parts opening,sources,skip,still,empty,mouse,keys,person,prepared,layout] [--out <folder>] [--timeout 600]
+//                             [--parts opening,sources,skip,still,empty,mouse,keys,person,old,lost,prepared,layout] [--out <folder>] [--timeout 600]
 //
 // --pixels is the resolution of the picture only: a software rasteriser needs seconds for a full one.
 // --plain works the mouse without the fine texture, which costs a busy machine 20 s at every turn of the wheel.
 // The parts about the first minute move the clock of the page by hand, so they say the same on a busy machine.
 // With --out they leave pictures there: the first minute as it is on this server.
+// The part `lost` writes into the people log of the server: one kept body, one note and one watch.
 import { mkdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
@@ -21,7 +22,7 @@ const { values } = parseArgs({
     size: { type: 'string', default: '1280x720' },
     pixels: { type: 'string', default: '0.4' },
     plain: { type: 'boolean', default: false },
-    parts: { type: 'string', default: 'opening,sources,skip,still,empty,mouse,keys,person,prepared,layout' },
+    parts: { type: 'string', default: 'opening,sources,skip,still,empty,mouse,keys,person,old,lost,prepared,layout' },
     out: { type: 'string', default: '' },
     timeout: { type: 'string', default: '600' },
   },
@@ -46,6 +47,8 @@ const browser = await chromium.launch({
 })
 let page
 let run
+/** While answers are lost on purpose, which the browser reports by itself. */
+let losing = false
 /** A page of its own, so that nothing is stored from one part to the next. */
 const fresh = async (options = {}) => {
   await page?.context().close()
@@ -55,6 +58,7 @@ const fresh = async (options = {}) => {
   page.on('console', (m) => {
     // Addresses this server does not have yet answer 404, which the browser reports by itself.
     if (/GPU stall due to ReadPixels|Failed to load resource: .*404/.test(m.text())) return
+    if (losing && /Failed to load resource: net::ERR_FAILED/.test(m.text())) return
     if (['error', 'warning'].includes(m.type())) problems.push(`console: ${m.text()}`)
   })
   page.on('pageerror', (e) => problems.push(`page error: ${e.stack ?? e}`))
@@ -219,7 +223,7 @@ async function firstMinute() {
   const start = await play(20_500, 100)
   const shown = await mark('shown')
   const said = times(start, shown)
-  for (const [words, when] of [['This planet is ', 1500], ['People wrote its physics', 7000], ['At tick ', 13_000], ['It goes on whether', 19_000]]) {
+  for (const [words, when] of [['This planet is ', 1500], ['People wrote this planet’s physics', 7000], ['At tick ', 13_000], ['This world goes on whether', 19_000]]) {
     const t = at(said, words)
     check(`"${words.trim()}" at T+${when / 1000} s`, onTime(t, when), t === null ? 'never said' : `${t} ms`)
   }
@@ -227,7 +231,7 @@ async function firstMinute() {
   const button = await mark('button')
   check('the button at T+2 s, with the focus', near(button - shown, 2000, 150) && start.at(-1).focus === 'go-down', `${Math.round(button - shown)} ms, focus on ${start.at(-1).focus}`)
   check('scale bar in every frame before the descent', start.filter((f) => f.t > shown).every((f) => f.scale), start.at(-1).scale)
-  check('no other words before the descent', start.every((f) => f.words.every((w) => ['Go down to one of them', 'Look around on my own', 'Connecting to the world server'].includes(w))))
+  check('no other words before the descent', start.every((f) => f.words.every((w) => ['Go down to a living body', 'Look around on my own', 'Connecting to the world server'].includes(w))))
 
   await bodies()
   await page.keyboard.press('Enter')
@@ -244,7 +248,7 @@ async function firstMinute() {
 
   const after = await play(29_000, 100)
   const told = times(after, arrived)
-  for (const [words, when] of [['Organism ', 3000], ['Nobody has looked at this place', 14_000], ['Behind it is a line of parents', 20_000]]) {
+  for (const [words, when] of [['Organism ', 3000], ['Nobody has looked at this place', 14_000], ['Behind this body is a line of parents', 20_000]]) {
     const t = at(told, words)
     check(`"${words.trim()}" ${when / 1000} s after the arrival`, onTime(t, when), t === null ? 'never said' : `${t} ms`)
   }
@@ -255,6 +259,8 @@ async function firstMinute() {
   check('the body is in the picture at the end', after.at(-1).shows)
   const place = await run('const s = app.screenOf(app.centreOf(BigInt(opening.choice.id))); return [s.x / innerWidth, s.y / innerHeight]')
   check('it stands at the left third', near(place[0], 1 / 3, 0.05), place.map((v) => v.toFixed(2)).join(', '))
+  const ring = await run('const c = document.querySelector("#marks circle"); return c && [c.cx.baseVal.value / innerWidth, c.cy.baseVal.value / innerHeight]')
+  check('a ring shows which body the words are about', ring !== null && near(ring[0], place[0], 0.02) && near(ring[1], place[1], 0.02), ring?.map((v) => v.toFixed(2)).join(', ') ?? 'no ring')
   check('the interface is up', (await seen()).words.includes('World'))
 }
 
@@ -287,7 +293,7 @@ async function withoutSources() {
   await to(arrived, 3700, '8-arrival')
   frames.push(...await play(27_000, 250, (f) => f.phase === 'over'))
   const told = times(frames, arrived)
-  check('beside the body only what has a source is said', told.every(([, s]) => /^(Organism |It lives |It has been alive |The first one (died|fell dormant) on the way down|The first one is no longer awake|It is night here|It died at tick )/.test(s)), told.map(([, s]) => s).join(' | '))
+  check('beside the body only what has a source is said', told.every(([, s]) => /^(Organism |It lives |It has lived |The body chosen for you (died|fell dormant) on the way down|The body chosen for you is no longer awake|It is night here)/.test(s)), told.map(([, s]) => s).join(' | '))
   await play(2000, 250)
   // They fade in by the clock of the browser, which is not held: a slow machine has its first frame of it late.
   let page9 = await seen()
@@ -325,8 +331,8 @@ async function skipping() {
   await run(dies)
   await play(1500, 250)
   const after = await seen()
-  check('a body that dies beside the person: said', after.said?.includes('is not awake') || /^It (died|rests|has)/.test(after.said ?? ''), after.said ?? 'nothing')
-  check('and there is a way to the next one', after.words.includes('Go to another one'), after.words.join(' '))
+  check('a body that dies beside the person: said', /^Organism [\d,]+ (died|is not awake|is dormant)/.test(after.said ?? ''), after.said ?? 'nothing')
+  check('and there is a way to the next one', after.words.includes('Go to another body'), after.words.join(' '))
   await page.click('#go-to-another')
   await play(12_000, 250, (f) => f.phase === 'beside')
   await play(4000, 250)
@@ -337,13 +343,13 @@ async function skipping() {
   await play(30_000, 500, (f) => f.phase === 'over')
   await run(dies)
   await play(1500, 250)
-  check('also after the first minute', (await seen()).words.includes('Go to another one'))
+  check('also after the first minute', (await seen()).words.includes('Go to another body'))
   await page.mouse.move(width / 2, height / 2)
   await page.mouse.down()
   await page.mouse.move(width / 2 + 60, height / 2, { steps: 4 })
   await page.mouse.up()
   await play(1500, 250)
-  check('and the offer goes when the person goes somewhere else', !(await seen()).words.includes('Go to another one'))
+  check('and the offer goes when the person goes somewhere else', !(await seen()).words.includes('Go to another body'))
 
   await fresh()
   await begin()
@@ -355,7 +361,7 @@ async function skipping() {
   await run(dies)
   await play(1500, 250)
   const alone = await seen()
-  check('who looks around alone is not told about a body that was never seen', !alone.words.includes('Go to another one') && !alone.said?.includes('is not awake'), alone.said ?? 'nothing said')
+  check('who looks around alone is not told about a body that was never seen', !alone.words.includes('Go to another body') && !/^Organism [\d,]+ (died|is not awake|is dormant)/.test(alone.said ?? ''), alone.said ?? 'nothing said')
 }
 
 async function still() {
@@ -379,7 +385,7 @@ async function nobody() {
   await begin()
   const frames = await play(16_000, 250)
   const said = times(frames, await mark('shown'))
-  check('nobody awake: said, and no way down is offered', at(said, 'Nothing is awake on this planet at tick') !== null && !frames.some((f) => f.words.includes('Go down to one of them')), said.map(([, s]) => s).join(' | '))
+  check('nobody awake: said, and no way down is offered', at(said, 'Nothing is awake on this planet at tick') !== null && !frames.some((f) => f.words.includes('Go down to a living body')), said.map(([, s]) => s).join(' | '))
   check('nobody awake: the way on stays', frames.at(-1).words.includes('Look around on my own'))
 }
 
@@ -471,23 +477,29 @@ async function mouse() {
     await fingers('touchEnd', 0)
   })
 
-  // Click on a body.
-  await run('app.visit(arg, true)', spot.cell)
-  await settle()
-  const who = await run(`const w = app.canvas.clientWidth, h = app.canvas.clientHeight
-    return app.renderer.creatures.placed.filter((p) => p.mesh).map((p) => ({ id: String(p.creature.id), s: app.screenOf(p.centre), px: p.pixels }))
-      .filter((p) => p.s && p.s.x > 260 && p.s.x < w - 40 && p.s.y > 40 && p.s.y < h - 140).sort((a, b) => b.px - a.px)[0] ?? null`)
-  if (!who) throw new Error('no body in the picture')
-  await page.mouse.click(who.s.x, who.s.y)
-  await settle()
-  const chosen = await view()
-  const card = await page.locator('#card').innerText()
-  const named = chosen.selected !== null && card.includes(`Organism ${Number(chosen.selected).toLocaleString('en')}`)
+  // Click on a body. The world goes on: one that falls dormant on the way there leaves nothing to look at, so another is taken.
+  let chosen, body
+  for (let i = 0; i < 4 && !body; i++) {
+    if (i > 0) await run('app.deselect()')
+    await run('app.visit(arg, true)', spot.cell)
+    await settle()
+    const who = await run(`const w = app.canvas.clientWidth, h = app.canvas.clientHeight
+      return app.renderer.creatures.placed.filter((p) => p.mesh).map((p) => ({ id: String(p.creature.id), s: app.screenOf(p.centre), px: p.pixels }))
+        .filter((p) => p.s && p.s.x > 260 && p.s.x < w - 40 && p.s.y > 40 && p.s.y < h - 140).sort((a, b) => b.px - a.px)[0] ?? null`)
+    if (!who) throw new Error('no body in the picture')
+    await page.mouse.click(who.s.x, who.s.y)
+    await settle()
+    chosen = await view()
+    body = await run(`const { selected } = app, gone = selected !== null && app.gone(selected), centre = selected === null ? null : app.centreOf(selected)
+      return gone ? null : { x: centre && app.screenOf(centre).x + 0, shown: selected !== null && app.shows(selected), card: document.getElementById('card').innerText,
+        edge: document.getElementById('card').getBoundingClientRect().left }`)
+    if (!body) console.log(`     organism ${chosen.selected} is not awake any more, another one`)
+  }
+  if (!body) throw new Error('four bodies were gone before the camera was there')
+  const named = chosen.selected !== null && body.card.includes(`Organism ${Number(chosen.selected).toLocaleString('en')}`)
   check('click selects a body', named, `organism ${chosen.selected}`)
-  check('and flies to it', chosen.distance < 0.5 && await run('return app.shows(app.selected)'), `${(100 * chosen.distance).toFixed(0)} cm away`)
-  const body = await run('const s = app.screenOf(app.centreOf(app.selected)); return s.x + 0')
-  const edge = await run('return document.getElementById("card").getBoundingClientRect().left')
-  check('the card does not cover it', body < edge - 40, `body at ${body.toFixed(0)} px, card from ${edge.toFixed(0)} px`)
+  check('and flies to it', chosen.distance < 0.5 && body.shown, `${(100 * chosen.distance).toFixed(0)} cm away`)
+  check('the card does not cover it', body.x !== null && body.x < body.edge - 40, `body at ${body.x?.toFixed(0)} px, card from ${body.edge.toFixed(0)} px`)
 
   // The card stays with its body: in the picture, or the words that say what became of it.
   const states = []
@@ -535,8 +547,13 @@ async function mouse() {
   await run('app.visit(arg, true)', spot.cell)
   await settle()
   const plain = await look()
-  // The interface has gone to rest meanwhile; a hand on the mouse brings it back.
-  await page.mouse.move(width / 2, height / 2 + 5)
+  // The interface has gone to rest meanwhile; a hand on the mouse brings it back. It rests again after 6 s,
+  // which a slow frame can last, so the hand keeps moving until the button is there.
+  for (let i = 0; i < 20; i++) {
+    await page.mouse.move(width / 2 + i % 2, height / 2 + 5)
+    if (await page.isVisible('[data-room="help"]')) break
+    await page.waitForTimeout(500)
+  }
   await page.click('[data-room="help"]')
   const lampBefore = await page.getAttribute('#toggle-lamp', 'aria-pressed')
   await page.click('#toggle-lamp')
@@ -829,6 +846,146 @@ async function person() {
   check('a browser that a program drives stores nothing', none.length === 0 && await run('return shell.mayStore') === false, JSON.stringify(none))
 }
 
+// ---------------------------------------------------------------- a server that lacks much, and one whose answers get lost
+
+/** The addresses the server had before the observatory. */
+const FIRST = /^\/api\/(health|cells|organisms|organism|timeline|history|globe|site|phylogeny|slowmo|drill|qa)(\/|$)/
+
+const sheetWords = () => page.locator('.sheet').last().innerText().then((t) => t.replace(/\s+/g, ' ').trim())
+/** Until the words of the open sheet contain one of these; the words themselves. */
+const sheetSays = async (words) => {
+  await page.waitForFunction((w) => {
+    const e = [...document.querySelectorAll('.sheet')].at(-1)
+    return e && w.some((s) => e.innerText.replace(/\s+/g, ' ').includes(s))
+  }, words, { polling: 100, timeout: 60_000 }).catch(() => {})
+  return sheetWords()
+}
+
+async function oldServer() {
+  const sent = []
+  await asPerson(`world=${values.world}`, sent)
+  await page.route('**/api/**', (route) => FIRST.test(new URL(route.request().url()).pathname) ? route.fallback() : route.fulfill({ status: 404, body: 'not found' }))
+  await page.goto(`${values.url}/?opening=0&pixels=${COARSE}&texture=0&world=${values.world}`, { waitUntil: 'load' })
+  await settle()
+  await run('app.visit(app.bedScenes[0].cell, true)')
+  await settle()
+  const id = await run('const c = app.liveCell(app.bedScenes[0].cell).creatures[0]; app.select(c.id, true); await app.hud.card.loaded; return Number(c.id)')
+  await settle()
+  const card = await page.locator('#card').innerText()
+  check('and its body has a ring when others lie beside it', await run('return !app.amongOthers(app.find(app.selected)) || document.querySelector("#marks circle") !== null'))
+  check('old server: the card is whole', /Length.*Parts.*Generation/s.test(card) && !/undefined|NaN|null/.test(card), card.replace(/\s+/g, ' ').slice(0, 200))
+  for (const [sheet, about, words] of [
+    ['line', { id }, 'The family record does not answer.'], ['keep', { id }, 'The log does not answer. Nothing can be kept now.'],
+    ['log', null, 'The log does not answer'], ['collection', null, 'does not answer'], ['question', null, 'does not answer'],
+    ['watch', null, 'You can watch, but it will not be counted.'],
+  ]) {
+    await run('shell.open(arg[0], arg[1])', [sheet, about])
+    const said = await sheetSays([words])
+    check(`old server, ${sheet}: says so and nothing else is wrong`, said.includes(words) && !/undefined|NaN|\[object/.test(said), said.slice(0, 220))
+    if (out) await page.screenshot({ path: join(out, `old-${sheet}.png`) })
+    await run('shell.sheetFrame.closeAll()')
+    await wait(300)
+  }
+  check('old server: nobody is told that something was stored', sent.every((s) => s.name === 'looks'), sent.map((s) => s.name).join(' '))
+}
+
+/** The server stores what a person writes, and the first answer to each is lost on its way. */
+async function lostAnswers() {
+  const health = await (await fetch(`${values.url}/api/status/${values.world}`)).json().catch(() => null)
+  if (health?.log !== 'open') {
+    console.log('note: this server has no log, nothing tried')
+    return
+  }
+  losing = true
+  const lost = new Set()
+  const posts = []
+  await asPerson(`world=${values.world}`, [])
+  await page.route('**/api/**', async (route) => {
+    const request = route.request()
+    const { pathname } = new URL(request.url())
+    if (request.method() !== 'POST' || pathname === '/api/looks') return route.fallback()
+    if (pathname === '/api/mine') return route.continue()
+    const body = request.postDataJSON()
+    const answer = await route.fetch()
+    posts.push({ pathname, body: JSON.stringify(body), status: answer.status() })
+    if (lost.has(pathname)) return route.fulfill({ response: answer })
+    lost.add(pathname)
+    return route.abort()
+  })
+  const total = async () => (await (await fetch(`${values.url}/api/log?limit=1`)).json()).total
+  /** The two requests to one address, and how many entries the log took meanwhile. */
+  const twice = async (what, path, before, stored) => {
+    const two = posts.filter((p) => p.pathname.startsWith(path))
+    check(`lost answer, ${what}: sent twice, the same, and stored once`,
+      two.length === 2 && two[0].body === two[1].body && two[0].status === 201 && two[1].status === 200 && await total() === before + stored,
+      `${two.map((p) => p.status).join(' ')}, ${await total() - before} new`)
+  }
+  await page.waitForFunction(() => window.shell.world.value?.key, null, { polling: 100 })
+  await run('shell.sheetFrame.closeAll(); app.visit(app.bedScenes[0].cell, true)')
+  await settle()
+  const id = await run('const c = app.liveCell(app.bedScenes[0].cell).creatures[0]; app.select(c.id, true); return Number(c.id)')
+  await settle()
+
+  const maybe = 'No answer came. It may or may not be stored.'
+  let before = await total()
+  await run('shell.open("keep", { id: arg })', id)
+  await page.waitForSelector('.keep input')
+  await page.fill('.keep input', 'Lost and found')
+  await page.click('.keep button.main')
+  check('lost answer, a kept body: may or may not be stored', (await sheetSays([maybe])).includes(maybe))
+  if (out) await page.screenshot({ path: join(out, 'lost-keep.png') })
+  await page.getByRole('button', { name: 'Retry' }).click()
+  check('and Retry shows the specimen', /Specimen \d+\./.test(await sheetSays(['Specimen '])), (await sheetWords()).slice(0, 200))
+  await twice('a kept body', '/api/specimens', before, 1)
+  await run('shell.sheetFrame.closeAll()')
+
+  before = await total()
+  await run('shell.open("log", null)')
+  await page.getByRole('button', { name: /^Write/ }).first().click()
+  await page.locator('.sheet textarea').first().fill('The answer to this note was lost on its way.')
+  await page.getByRole('button', { name: /^Put it in the log|^Add it to the log/ }).first().click()
+  check('lost answer, a note: may or may not be stored', (await sheetSays([maybe])).includes(maybe))
+  await page.getByRole('button', { name: 'Retry' }).click()
+  await page.waitForFunction(() => !document.querySelector('.sheet')?.innerText.includes('No answer came.'), null, { polling: 100 })
+  await wait(500)
+  await twice('a note', '/api/notes', before, 1)
+  await run('shell.sheetFrame.closeAll()')
+
+  // A body can die on the way to it. The page then says so and offers another one, and so does this.
+  for (let i = 0; i < 5; i++) {
+    posts.length = 0
+    lost.delete('/api/watches')
+    before = await total()
+    await run('app.deselect(); shell.open("watch")')
+    await page.getByRole('button', { name: /Pick one/ }).click()
+    check('lost answer, the opening of a watch: may have been opened', (await sheetSays(['A watch may have been opened.'])).includes('A watch may have been opened.'))
+    await page.getByRole('button', { name: 'Retry' }).click()
+    await page.waitForSelector('.watch:is([data-phase="watching"], [data-phase="question"], [data-phase="offer"])')
+    if (await page.locator('.watch[data-phase="offer"]').count() === 0) break
+    console.log(`note: ${(await sheetWords()).match(/[^.]*no longer awake[^.]*\./)?.[0].trim() ?? 'back at the offer'} Another watch`)
+    await run('shell.sheetFrame.closeAll()')
+    await wait(500)
+  }
+  await twice('the opening of a watch', '/api/watches', before, 1)
+  if (await page.locator('.watch[data-phase="watching"]').count()) {
+    await drawn(2)
+    const ring = await run(`const c = document.querySelector('#marks circle'), s = app.followed !== null && app.shows(app.followed) ? app.screenOf(app.centreOf(app.followed)) : null
+      return { shown: s !== null, off: s && c ? Math.hypot(c.cx.baseVal.value - s.x, c.cy.baseVal.value - s.y) : null }`)
+    check('the watched body has a ring, among others that may lie beside it', !ring.shown || (ring.off !== null && ring.off < 12), JSON.stringify(ring))
+  }
+  await page.waitForSelector('.watch[data-phase="question"], .watch[data-phase="done"]')
+  await page.keyboard.press('3')
+  await page.getByRole('button', { name: 'Put it in the log' }).click()
+  check('lost answer, a watch: may or may not be stored', (await sheetSays([maybe])).includes(maybe))
+  await page.getByRole('button', { name: 'Retry' }).click()
+  await page.waitForSelector('.watch[data-phase="done"]')
+  check('and Retry shows what was measured', /is in the log/.test(await sheetWords()), (await sheetWords()).slice(0, 260))
+  await twice('the answer of a watch', '/api/watch/', before, 2)
+  if (out) await page.screenshot({ path: join(out, 'lost-watch.png') })
+  await page.goto('about:blank')
+  losing = false
+}
+
 // ---------------------------------------------------------------- a prepared world
 
 async function prepared() {
@@ -871,7 +1028,13 @@ const clashes = () => run(`
 async function layout() {
   await fresh()
   await open('pixels=0.02&texture=0')
-  const longest = 'It has been alive for 113 seconds of its own time. One such second takes 12.5 seconds here.'
+  const longest = [
+    'People wrote this planet’s physics and placed 16 single cells. Nobody has designed a body since.',
+    'At tick 199,999 of its time this planet held 8,192 living bodies and 65,536 dormant ones.',
+    'It has lived for 213 seconds of its own time. One such second takes 12.5 seconds to watch.',
+    'People have looked at this place in 999 earlier visits. The last was on 25 September 2026.',
+    'Behind this body is a line of parents without a gap. 999 of them are on record.',
+  ]
   const id = await run('return app.bedScenes[0].cell')
   const cdp = await page.context().newCDPSession(page)
   // The last two are what a person gets who sets text to 200 %, and who zooms the page to 200 %.
@@ -889,7 +1052,7 @@ async function layout() {
     for (const [state, code] of states) {
       await run(`${code}; shell.fade.touch()`)
       if (state !== 'with a sheet') await settle()
-      await run('app.hud.narration.say(arg, true)', longest)
+      await run('app.hud.narration.say(arg, true)', longest[0])
       // An open sheet has the word; a card does in a small window.
       const covered = state === 'with a sheet' || (state === 'with a card' && await run(`return matchMedia('(max-width: 56em)').matches`))
       let found = null
@@ -903,15 +1066,38 @@ async function layout() {
       const { boxes, bad } = found
       check(`${name}, ${state}: nothing overlaps`, bad.length === 0 && boxes.includes('#scale') && boxes.includes('#sentence') !== covered, bad.length > 0 ? bad.join('; ') : boxes.join(' '))
       if (!covered) {
-        const lines = await run(`const e = document.getElementById('sentence'), s = getComputedStyle(e)
-          return Math.round((e.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight))`)
-        check(`${name}, ${state}: the sentence has at most two lines`, lines <= 2, String(lines))
+        const lines = await run(`const e = document.getElementById('sentence'), s = getComputedStyle(e), was = e.textContent
+          const lines = arg.map((words) => { e.textContent = words
+            return Math.round((e.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight)) })
+          e.textContent = was
+          return lines`, longest)
+        check(`${name}, ${state}: no sentence has more than two lines`, lines.every((n) => n <= 2), lines.join(' '))
       }
       if (out) await page.screenshot({ path: join(out, `layout-${name.replace(/[^\w]+/g, '-')}-${state.replace(/ /g, '-')}.png`) })
     }
     await page.keyboard.press('Escape')
     await run('app.deselect()')
   }
+  await fresh({ viewport: { width: 390, height: 844 }, hasTouch: true })
+  await open('pixels=0.02&texture=0')
+  const apart = await run(`const range = document.createRange(); range.selectNodeContents(document.querySelector('h1'))
+    return document.querySelector('#rooms').getBoundingClientRect().left - range.getBoundingClientRect().right`)
+  check('telephone: the name does not touch the rooms', apart >= 0, `${apart.toFixed(0)} px between them`)
+  await page.tap('#fold-places')
+  await page.tap('#place-list button:has-text("The vents")')
+  check('telephone: the list goes when a place is chosen', await page.getAttribute('#fold-places', 'aria-expanded') === 'false')
+  await page.waitForFunction(() => window.observatory.hud.narration.now !== null, null, { polling: 100 })
+  await run('shell.fade.touch()')
+  await wait(500)
+  check('telephone: the words of the place can be read', await page.isVisible('#sentence'), await page.textContent('#sentence'))
+  const whole = await run(`const id = Number(app.placed.filter((p) => app.shows(p.creature.id))[0].creature.id)
+    await shell.go({ to: 'body', id, cell: ${id} }, { cut: true })
+    const p = app.placed.find((q) => Number(q.creature.id) === id)
+    app.draw(app.renderer, performance.now())
+    const r = p.radius * app.hud.bar.pixels / app.hud.bar.metres
+    const { x } = app.screenOf(p.centre)
+    return [x - r, x + r]`)
+  check('telephone: a body fits into the width', whole[0] >= 0 && whole[1] <= 390, whole.map((v) => v.toFixed(0)).join(' to '))
 }
 
 try {
@@ -923,6 +1109,8 @@ try {
   if (parts.has('mouse')) await mouse()
   if (parts.has('keys')) await keyboard()
   if (parts.has('person')) await person()
+  if (parts.has('old')) await oldServer()
+  if (parts.has('lost')) await lostAnswers()
   if (parts.has('prepared')) await prepared()
   if (parts.has('layout')) await layout()
 } catch (e) {

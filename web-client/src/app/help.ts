@@ -66,6 +66,6 @@ export function helpSheet(root: HTMLElement, sheets: Sheets, app: Observatory, k
       app.settings.lamp = on ? 'on' : 'off'
       app.wake()
     }),
-    make('p', { class: 'note' }, 'The lamp is ours and does not touch the world. It comes on by itself in the dark.'),
+    make('p', { class: 'note' }, 'The lamp belongs to the camera and does not touch the world. It comes on by itself in the dark.'),
   )
 }

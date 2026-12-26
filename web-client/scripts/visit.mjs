@@ -238,6 +238,12 @@ const head = values.examples
 /** What a person reads now, for the log of this run. */
 const reads = async (selector = '.sheet:not([hidden])') => console.log(`     "${(await text(selector)).slice(0, 700)}"`)
 const beside = 'opening.phase === "beside"'
+/**
+ * While its clock is held the page cannot measure the speed of the world: it would be many times too fast. So the server's
+ * own measurement stands in for it, and without one the page knows none.
+ */
+const holdSpeed = async () => run('Object.defineProperty(app.clock, "ticksPerSecond", { configurable: true, get: () => arg })',
+  await server(`api/status/${values.world}`).then((s) => s.ticks_per_s ?? null, () => null))
 
 // ---------------------------------------------------------------- the visit
 
@@ -246,6 +252,7 @@ try {
   await page.clock.pauseAt(new Date(Date.now() + 1000))
   await page.goto(`${values.url}/?world=${values.world}&pixels=${COARSE}${values.plain ? '&texture=0' : ''}`, { waitUntil: 'load' })
   await slowly('app && opening && app.world.ready && app.census !== null && app.vitals.cells !== null')
+  await holdSpeed()
   await slowly('opening.marks.shown', 20)
   const since = (mark) => run('return performance.now() - (opening.marks[arg] ?? NaN)', mark)
   await play(3000 - await since('shown'))
@@ -271,15 +278,15 @@ try {
   await reads('#sentence')
   await play(17_000 - await since('arrived'), 100, 'opening.phase === "over"')
   await reads('#sentence')
-  await play(23_000 - await since('arrived'), 100, 'opening.phase === "over"')
+  await play(33_000 - await since('arrived'), 100, 'opening.phase === "over" || document.getElementById("follow-back")')
+  await play(1500)
   await reads('#sentence, #offers')
   await shoot('what-is-behind-it', 'What is behind it, and the ways on.')
   await play(30_000, 250, 'shell.ready')
   // A body can die beside the person. Then the page offers the next one.
   for (let i = 0; i < 4 && await run('return document.getElementById("go-to-another") !== null'); i++) {
     await reads('#sentence, #offers')
-    // Under the held clock the page cannot know the speed of the world, so the picture must not name one.
-    await run('app.clock.samples = []; app.clock.record = () => {}')
+    await holdSpeed()
     if (i === 0) await shoot('it-died', 'The body died meanwhile. The page says so and offers the next one.')
     await run('document.getElementById("go-to-another").click()')
     await play(20_000, 100, beside)
@@ -290,12 +297,13 @@ try {
   // From here on the clock runs as it does for a person, so that the page measures the real speed of the world.
   await page.clock.resume()
   real = true
-  await run('delete app.clock.record; app.clock.samples = []')
+  await run('delete app.clock.ticksPerSecond; app.clock.samples = []')
   await wait(20_000)
   await page.mouse.move(width / 2, height / 2)
   await wait(1000)
-  await shoot('page', 'The whole page, after the first minute.')
+  // Read before the picture: that can take longer than the 6 s after which the interface fades.
   check('the page says what a person can do', /Look/.test(await text('#acts')), await text('#acts, #rooms'))
+  await shoot('page', 'The whole page, after the first minute.')
 
   // The card: a click on the body. When it has died meanwhile, on the one nearest to the middle, as a person would.
   const record = 'document.querySelector("#card:not([hidden]) .readings + .readings > div")'
@@ -324,10 +332,17 @@ try {
   }
   await play(1500)
   await reads('#card')
+  check('a ring says which body the card is about, when others lie beside it',
+    await run('const c = app.selected === null ? null : app.find(app.selected); return !c || !app.amongOthers(c) || document.querySelector("#marks circle") !== null'))
   await shoot('card', 'The card of the body: what is streamed, and the record of the server.')
 
   // How a number was measured.
-  await page.click('#card [data-figure="organism_own_speed"], #card [data-figure]')
+  for (const key of ['="organism_own_speed"', '="organism_drift_speed"', '']) {
+    const measured = page.locator(`#card [data-figure${key}]`).first()
+    if (await measured.count() === 0) continue
+    await measured.click()
+    break
+  }
   await wait(1500)
   await play(500)
   await reads()
@@ -368,6 +383,7 @@ try {
     if (await page.locator('.watch[data-phase="watching"]').count() > 0) break
   }
   check('the watched body is in the picture', await run('return app.followed !== null && (app.shows(app.followed) || document.querySelector(".watch-tell").textContent.includes("wake"))'))
+  check('and a ring says which one it is', await run('return !app.shows(app.followed) || document.querySelector("#marks circle") !== null'))
   await shoot('watching', 'The watch: one body, no numbers.')
   await page.waitForFunction(() => document.querySelector('.watch')?.dataset.phase !== 'watching', null, { polling: 500 })
   await reads()

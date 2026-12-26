@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
-  anotherWords, bodyLine, emptyLine, foundersLine, goneWords, heldLine, lineLine, planetSize, preparedDetail, preparedLine, preparedRows, timeLine, visitsLine,
+  anotherWords, bodyLine, emptyLine, foundersLine, GOES_ON, goneWords, heldLine, lineLine, planetSize, preparedDetail, preparedLine, preparedRows, timeLine, visitsLine,
 } from '../src/app/words'
-import { describe as inWords, lightWords, movedWords } from '../src/app/description'
+import { describe as inWords, exposureWords, lightWords, movedWords } from '../src/app/description'
 import { motionWords } from '../src/hud/card'
 import { readingMs } from '../src/hud/narration'
 import type { Fate, OrganismDetail, Status } from '../src/net/api'
@@ -22,15 +22,15 @@ describe('sentences of the first minute', () => {
 
   it('says who placed the first cells only when the server knows', () => {
     const s = answer<Status>('status.running')
-    expect(foundersLine(s.founders)).toBe('People wrote its physics and placed 16 single cells. Nobody has designed a body since.')
+    expect(foundersLine(s.founders)).toBe('People wrote this planet’s physics and placed 16 single cells. Nobody has designed a body since.')
     expect(foundersLine(answer<Status>('status.prepared').founders)).toBeNull()
     expect(foundersLine(null)).toBeNull()
   })
 
   it('counts who is there, and leaves the dormant out until they are counted', () => {
-    expect(heldLine({ tick: 46_484, living: 8167, dormant: 49_557 })).toBe('At tick 46,484 it held 8,167 living bodies and 49,557 dormant ones.')
-    expect(heldLine({ tick: 46_484, living: 1, dormant: 1 })).toBe('At tick 46,484 it held 1 living body and 1 dormant one.')
-    expect(heldLine({ tick: 46_484, living: 8167, dormant: null })).toBe('At tick 46,484 it held 8,167 living bodies.')
+    expect(heldLine({ tick: 46_484, living: 8167, dormant: 49_557 })).toBe('At tick 46,484 of its time this planet held 8,167 living bodies and 49,557 dormant ones.')
+    expect(heldLine({ tick: 46_484, living: 1, dormant: 1 })).toBe('At tick 46,484 of its time this planet held 1 living body and 1 dormant one.')
+    expect(heldLine({ tick: 46_484, living: 8167, dormant: null })).toBe('At tick 46,484 of its time this planet held 8,167 living bodies.')
     expect(heldLine(null)).toBeNull()
   })
 
@@ -75,41 +75,44 @@ describe('sentences of the first minute', () => {
   it('names a body, its age in its own time, and how fast the computer is', () => {
     expect(bodyLine(88_404, 13, 0.0601)).toBe('Organism 88,404. 13 parts, 6 cm long.')
     expect(bodyLine(7, 1, 0.004)).toBe('Organism 7. 1 part, 4 mm long.')
-    expect(timeLine(10_416, 10_000, 12.8)).toBe('It has been alive for 13 seconds of its own time. One such second takes 2.5 seconds here.')
-    expect(timeLine(10_416, 10_000, 512)).toBe('It has been alive for 13 seconds of its own time. It lives 16 times faster than you do.')
-    expect(timeLine(10_416, 10_000, null)).toBe('It has been alive for 13 seconds of its own time.')
+    expect(timeLine(10_416, 10_000, 12.8)).toBe('It has lived for 13 seconds of its own time. One such second takes 2.5 seconds to watch.')
+    expect(timeLine(10_416, 10_000, 512)).toBe('It has lived for 13 seconds of its own time. It lives 16 times faster than you do.')
+    expect(timeLine(10_416, 10_000, null)).toBe('It has lived for 13 seconds of its own time.')
     // Without the tick of its birth there is nothing to say about its age.
     expect(timeLine(10_416, null, 12.8)).toBeNull()
     expect(timeLine(10_416, null, 512)).toBe('It lives 16 times faster than you do.')
   })
 
-  it('says who looked here before', () => {
+  it('says who looked here before, without a log that nobody has heard of', () => {
     const place = answer<Answer<'GET /api/looks/{world}/{cell}'>>('looks.place_unseen')
-    expect(visitsLine(place)).toMatch(/^Nobody has looked at this place since the log began on \d+ \w+ \d{4}\.$/)
-    expect(visitsLine({ ...place, visits: 3, last_utc: '2026-12-24T10:00:00Z' })).toBe('3 visits have looked here. The last was on 24 December 2026.')
+    expect(visitsLine(place)).toMatch(/^Nobody has looked at this place since visits were first counted, on \d+ \w+ \d{4}\.$/)
+    expect(visitsLine({ ...place, visits: 3, last_utc: '2026-12-24T10:00:00Z' })).toBe('People have looked at this place in 3 earlier visits. The last was on 24 December 2026.')
+    expect(visitsLine({ ...place, visits: 1, last_utc: null })).toBe('People have looked at this place in 1 earlier visit.')
     expect(visitsLine(null)).toBeNull()
   })
 
   it('counts the parents on record', () => {
-    expect(lineLine(29)).toBe('Behind it is a line of parents without a gap. 29 of them are on record.')
+    expect(lineLine(29)).toBe('Behind this body is a line of parents without a gap. 29 of them are on record.')
     expect(lineLine(0)).toBeNull()
     expect(lineLine(null)).toBeNull()
   })
 
-  it('says what became of a body', () => {
+  it('says by its name what became of a body that has left the picture', () => {
     const dead = answer<Fate>('fate.dead')
-    expect(goneWords(dead.id, dead)).toMatch(/^It died at tick [\d,]+: .+\. It left /)
+    expect(goneWords(dead.id, dead)).toMatch(/^Organism [\d,]+ died at tick [\d,]+: .+\. It left /)
+    expect(goneWords(5300, answer<Fate>('fate.dormant'))).toBe('Organism 5,300 is dormant. It keeps its number and may wake.')
     expect(goneWords(5300, null)).toBe('Organism 5,300 is not awake.')
   })
 
   it('says that the first body died only when it did', () => {
-    expect(anotherWords('dead')).toBe('The first one died on the way down. This is another.')
-    expect(anotherWords('dormant')).toBe('The first one fell dormant on the way down. This is another.')
-    for (const unknown of ['unknown', null]) expect(anotherWords(unknown)).toBe('The first one is no longer awake. This is another.')
+    expect(anotherWords('dead')).toBe('The body chosen for you died on the way down. This is another one.')
+    expect(anotherWords('dormant')).toBe('The body chosen for you fell dormant on the way down. This is another one.')
+    for (const unknown of ['unknown', null]) expect(anotherWords(unknown)).toBe('The body chosen for you is no longer awake. This is another one.')
   })
 
   it('leaves time to read', () => {
-    expect(readingMs('It goes on whether anybody looks or not.')).toBe(2200 + 8 * 280)
+    expect(readingMs(GOES_ON)).toBe(2200 + 9 * 280)
+    expect(GOES_ON).toBe('This world goes on whether anybody looks or not.')
   })
 })
 
@@ -138,7 +141,14 @@ describe('description', () => {
 
   it('tells light and dark', () => {
     expect(lightWords(0.5, false)).toBe('The star stands 30\u00b0 above the horizon.')
-    expect(lightWords(-0.5, true)).toBe('It is night; the star is 30\u00b0 below the horizon. The lamp is on. It is ours and does not touch the world.')
+    expect(lightWords(-0.5, true)).toBe('It is night; the star is 30\u00b0 below the horizon. The lamp is on. It belongs to the camera and does not touch the world.')
+  })
+
+  it('says that a dark place is exposed longer', () => {
+    expect(exposureWords(1.2)).toBeNull()
+    expect(exposureWords(2.04)).toBe('The picture is exposed 2.0 times longer than land at noon would need.')
+    expect(exposureWords(12.4)).toBe('The picture is exposed 12 times longer than land at noon would need.')
+    expect(exposureWords(0.4)).toBe('The picture is exposed 2.5 times shorter than land at noon would need.')
   })
 
   it('is made of streamed values only', () => {
@@ -152,10 +162,11 @@ describe('description', () => {
     } as unknown as PlanetState
     const words = inWords({
       planet, subsolar: [1, 0, 0], radiusM: 80, dir: [1, 0, 0], distanceM: 0.4, close: true, tick: 46_484, bodies: 1,
-      inView: [{ id: 88_404, parts: 13, away: 0.4 }], lamp: false, moved: { moved: 0, of: 1 },
+      inView: [{ id: 88_404, parts: 13, away: 0.4 }], lamp: false, longer: 16, moved: { moved: 0, of: 1 },
     }).join(' ')
     expect(words).toContain('sea bed under 6 m of water. 20.0 \u00b0C. Current 14 cm/s.')
     expect(words).toContain('1 body is awake in this place. 1 in the picture. The nearest is organism 88,404, 13 parts, 40 cm away.')
+    expect(words).toContain('The picture is exposed 16 times longer than land at noon would need.')
     expect(words).not.toMatch(/creature|animal/)
   })
 })

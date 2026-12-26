@@ -25,15 +25,17 @@ distance, horizon in view, through the surface of the sea, with nothing on the p
 bar. Any key, click or turn of the wheel ends the move at its end point. Beside the body the page says
 which one it is, then hands over: first the three acts, then everything else. With reduced motion the
 move is five stills of 1.6 seconds. When the body dies while a person is with it, the page says so and
-offers "Go to another one": the next body by the same rule.
+offers "Go to another body": the next body by the same rule.
 
-Every sentence has a source (`src/app/words.ts`, `src/app/opening.ts`). When the source has not
+Every sentence has a source (`src/app/words.ts`, `src/app/opening.ts`), stands alone on the screen and
+names what it speaks of: the button and a sentence can be read in any order. Other bodies may lie beside
+the one that is meant, so that one has a ring: here, beside its card and in a watch. When the source has not
 answered at the time of the sentence, the sentence is left out, and nothing takes its place. A server
 without `/api/status`, `/api/looks` or `/api/line` therefore gives a shorter minute, not a wrong one.
 Browsers driven by a program skip it unless `opening=1` is given; so does a prepared world.
 
 Which body: the liveliest patch of sunlit, shallow bed, and there the body with the most parts, among equals the
-last one born (`src/app/why.ts`). "Why this one?" says so on the page, and how many parts a typical body has.
+last one born (`src/app/why.ts`). "Why this body?" says so on the page, and how many parts a typical body has.
 A body that dies on the way is replaced by the next one of the same rule and the move bends there.
 
 ## The page
@@ -58,6 +60,11 @@ speed and enough was received, and the picture is marked as a recording while it
 invented between two frames beyond the straight line between them.
 
 A prepared world has an amber frame and a sentence that says what a person did to it.
+
+What a person puts into the log (a watch, a kept body, a note) is stored once. When the answer is lost,
+the page says that it may or may not be stored; "Retry" sends the same request with the same id again,
+and the server gives its first answer. Until then the words cannot be changed. A server that has no log
+or no family record leaves the rest of the page as it is: what needs them says that they do not answer.
 
 Sheets come from the table `src/sheets/index.ts`. A sheet that is not in the table has no button, no key
 and no line in the help.
@@ -84,13 +91,17 @@ works the page with a real mouse and with touch (drag, wheel and pinch from the 
 the hand held still, click on an organism, on a place and on land, the switches) and with the keyboard
 alone (every control has a name, a ring and 24 px, focus goes into a sheet and comes back), and looks for
 blocks that cover each other at 1280x720, 1920x1080, 3840x2160 and with text at 200 %.
+Two parts are about the server: `old` answers 404 at every address of the observatory, and `lost` lets
+the server store what a person writes and drops the first answer to each. It leaves a specimen, a note and
+a watch in the log of that server.
 `--parts opening,keys` runs some of it, `--plain` spares a slow machine the fine texture, `--out` leaves
 pictures. Some parts answer addresses from `test/fixtures`; they test the page and show no world.
 
 `visit` makes one whole visit with mouse and keyboard, as a person who has never been here: the first minute,
 the way down, the card, the line, a watch, keeping, the question, the log, how a number was measured, and
-coming back a day later. It prints every sentence it reads and leaves numbered pictures and `list.txt`. Nothing is intercepted,
-so with a server that lacks an address it shows what the page does then. With `--examples` such addresses
+coming back a day later. It holds the clock of the page during the first minute; the speed of the world is
+then the one the server gives. It prints every sentence it reads and leaves numbered pictures and
+`list.txt`. Nothing is intercepted, so with a server that lacks an address it shows what the page does then. With `--examples` such addresses
 are answered from `test/`; the pictures then carry a stamp, and `list.txt` names the addresses under each.
 
 ## Layout
@@ -137,7 +148,23 @@ Computed from those:
   and the warmer light it gives back.
 - The star sets softly over the width of the terminator, and high ground keeps some light of the sky
   after sunset. Both widths are set by eye.
-- Shadows of the relief on ground, sea and cloud are cast by the drawn ground.
+- Ground above the sea stands above most of the air. Its shade gets less light from the sky, and light from
+  below, which the lit sea and the streamed clouds send up.
+- Shadows of the relief on ground, sea and cloud are cast by the drawn ground. Shadows of bodies are wider
+  at the edge the further off the body is, by the width of the star's disc, 0.53 degrees; under water by
+  more, for the waves and the scattering, which is set by eye. The star in the sky is as wide as that, and its
+  disc always burns out.
+- The roughness of the sea is that of Cox and Munk (1954) for the streamed wind of the place, a mean square
+  slope of 0.003 + 0.00512 times the wind in m/s. It sets the glare of
+  the star, how much sky the sea mirrors at a low angle, and how strong the drawn waves are: what is drawn
+  as waves is taken out of the glare, so the two together keep the measured slopes.
+- Lava has the colour of a black body at its streamed temperature, cooler towards the edges of a seam, and
+  lights the crust beside it. How bright it is against daylight is set by eye. No snow is drawn on a seam or
+  right beside it, though the stream may give snow and lava for the same cell.
+- A light meter reads every picture close up, and the exposure follows it. The first picture of a place is
+  read before it is shown, and so is each one in which more of its bodies appear within the first 3 s. Noon, dusk and night therefore look about equally bright; the description of the
+  picture (key D) says how much longer or shorter it is exposed than land at noon would need, and
+  whether the lamp is on.
 - The colour of the land: pale sand where the streamed rain is low, dark soil where it is high; iron red
   where it is warm, grey brown where it is cold; darker on older crust; bright sediment on low land and
   bare rock on high land, steep faces and uplifted crust. The colours themselves are ours: the stream
@@ -154,7 +181,15 @@ rivers, ash, humidity, props) are decoded and left aside.
 
 Illustrative, there to give scale and depth, and not simulated:
 
-- grain, ripples and small relief of the ground, waves and light caustics
+- the ground close by: small relief, ripple marks 11.5 cm apart where sediment lies, their crests across the
+  streamed wind to within 15 degrees, grains of sand
+  0.85 mm wide with a coarse one here and there, and crystals of that size in bare rock
+- the waves of the sea, their gusts and the single flashes of glitter. Their mean slopes and the mean
+  brightness of the glitter are those of the streamed wind
+- the net of light on the bed and the shafts it throws through the water. A mesh is 0.16 of the depth wide,
+  so 1 m at 6 m. Its contrast falls with the depth, and it fades out in less than 1.2 m of water and on faces
+  the light only grazes. It is strong where the streamed waves are higher
+  than 6 cm, moves only with simulated time, and adds no light: it only moves it about
 - the land between two cell centres: the course of the coast, hills, and valleys cut by rivers, in shape
   and colour alike. It stands in full from 28 m on, sinks back as one comes nearer, and is gone at 10 m;
   bodies near a coast are moved up or down with the ground under them.
@@ -170,23 +205,49 @@ Illustrative, there to give scale and depth, and not simulated:
 - the shape of clouds. The stream gives one optical depth per cell; the wisps, their frayed edges and
   their stretching along the streamed wind are ours. The depth is interpolated between cells, so
   neighbours with thick cloud join into one system, and every cell is balanced to keep its streamed
-  mean: on the reference world 94% of the cells are within 10%, 98% between -22% and +16%, the worst
-  at half and at one and a half times the streamed value, and the planet as a whole is 3.5% too high
+  mean: on the reference world 87% of the cells are within 10%, 98% between -26% and +22%, the worst
+  at half and at one and a half times the streamed value, and the planet as a whole is 0.6% too high
 - the ragged edge of the snow, of the sea ice and of bare rock inside a cell. Where snow lies is
   streamed as covered or not, cell by cell
 - the dark band along every shore, for ground the sea has wetted: up to 38% darker within 0.35 m of
   the sea level. The stream has no tide
 - the seams of glowing lava inside a cell. Where lava is, its flux and its temperature are streamed
 - surf on the shore: its strength follows the streamed wave height, its shape is ours
-- suspended particles near the camera
+- suspended particles near the camera. One out of focus is drawn as a dim soft disc
 - the look of each tissue: hue, cell pattern, wetness, glitter of mineral. The stream gives only the
   fractions and the amount of mineral
+- how energy shows: a body with full stores is dense in pigment, with amber drops under the skin close up; one with
+  empty stores is pale and lets light through. The energy itself is streamed
 - the depth of the air, drawn thick enough to see on a planet of 80 m radius
-- exposure, underwater white balance, the contrast of the picture from orbit, focus blur and the
-  optional observer lamp
+- exposure, underwater white balance, focus blur and the optional observer lamp. In the air the exposure
+  lets the brightest tenth of the picture burn out, so that the star's path on the sea does not leave
+  everything else dark; under water the brightest hundredth
+- the contrast of the picture: more of it from orbit, and between 8 m and 90 m the shade is printed
+  up to 1.8 stops lighter, as film for landscapes does. Highlights roll off slowly
 
-The "Fine texture" switch or `texture=0` turns off the first nine; what is left of the ground, sea and
+Most bodies have the same colour because the world is that uniform: at tick 40,000 of the reference world
+7,404 of the 8,192 bodies stream a pigment that absorbs at 660 nm, red, which leaves blue green. Of the rest
+571 absorb between 670 and 699 nm, 180 between 626 and 647 nm, and six at 780 nm look nearly white. None glows. Age,
+infection and damage are not in the stream of bodies, so no body shows them.
+
+The "Fine texture" switch or `texture=0` turns off the first eleven; what is left of the ground, sea and
 clouds is then only streamed values, smoothed between cells.
+
+What a picture costs, in texture reads per pixel, mean over a picture of 800 by 450: first
+the ground and the bodies, then air, sea and water. The passes and the draw calls are the same in both.
+
+| view | full picture | cheaper picture |
+| --- | --- | --- |
+| planet, 340 m | 21 + 7 | 21 + 7 |
+| coast, 45 m | 26 + 25 | 24 + 24 |
+| sea, 11 m | 37 + 33 | 32 + 28 |
+| under water, 6 m | 32 + 19 | 25 + 12 |
+| a body, 0.2 m | 64 + 19 | 49 + 12 |
+
+On top of that the grains of the bed take arithmetic close by, 8 turns of a small loop per pixel or 16, and no
+reads. The page draws fewer pixels while it moves on a slow machine; below half of the screen's own it also
+takes the cheaper picture: half as many samples of the net of light, 9 instead of 16 per shadow, no shafts,
+ripples or finest waves. `pixels=0.45` asks for it.
 
 Two cut-aways help the eye on the way down and have no effect on other views: clouds open while the
 camera descends through them, and between 1 m and 20 m from the bed the water is drawn up to 70%

@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import type { Entry } from '../../src/net/contract'
 import { type Specimen, statusWords } from '../../src/sheets/collection'
-import { checkWords, dayWords, directionWords, EMPTY, entryWords, HEAD, joinedDays, KIND_WORDS, type LogPage, measureValue, rowsOf, waitsUnseen } from '../../src/sheets/log_model'
-import { changedOne, drawnOf, followedWords, LITTLE, mostDeaths, type Since, sinceWords, STILL_KEPT } from '../../src/sheets/since_model'
+import {
+  ABOUT_KEY, checkWords, dayWords, deletedWords, directionWords, EMPTY, entryWords, HEAD, HEAD_ONE, joinedDays, KIND_WORDS, type LogPage, measureValue, nobodyWrote,
+  rowsOf, waitsUnseen,
+} from '../../src/sheets/log_model'
+import { changedOne, drawnOf, followedWords, LITTLE, mostDeaths, sameWords, type Since, sinceWords, STILL_KEPT } from '../../src/sheets/since_model'
 import { LOG_AWAY } from '../../src/sheets/states'
 import broken from '../fixtures/observatory/log_check.broken.json'
 import holds from '../fixtures/observatory/log_check.holds.json'
+import lots from '../fixtures/observatory/log.lots.json'
 import newest from '../fixtures/observatory/log.newest.json'
 import continued from '../fixtures/observatory/since.continued.json'
 import fromZero from '../fixtures/observatory/since.from_zero.json'
@@ -35,15 +39,49 @@ describe('the entries of the log', () => {
         "466 specimen: Specimen 1: organism 88,871 was kept.",
         "465 watch: Watch 17 of organism 88,938. A person said: it moved by itself. The instrument: 0 mm by its own force. They disagree.",
         "464 watch: Watch 17 was opened on organism 88,938.",
-        "442 watch: Watch 16 was opened on organism 69,299.",
-        "413 watch: Watch 15 was opened on organism 69,098.",
+        "442 watch: Watch 16 was opened on organism 85,370.",
+        "413 watch: Watch 15 was opened on organism 90,688.",
       ]
     `)
+  })
+
+  it('say of a secret of the day whether its draws can be checked', () => {
+    const [next, first] = (lots.answer as unknown as LogPage).entries
+    const words = (e: Entry): string => entryWords(e).replaceAll('\u00a0', ' ')
+    expect(words(first)).toBe('On 25 December 2026 the bodies for watches are drawn with a new secret. This entry has its hash.')
+    expect(words(next)).toMatch(/ The secret of 25 December 2026 is out: anybody can now check which bodies were drawn that day\.$/)
+    const lost = { ...next, data: { ...next.data, ended: { seq: 1, day_utc: '2026-12-25', secret: null } } } as Entry
+    expect(words(lost)).toMatch(/ The secret of 25 December 2026 was lost, so nobody can check which bodies were drawn that day\.$/)
   })
 
   it('call nobody wrong and say what people and the instrument say', () => {
     const w = entry(465)
     expect(w.kind === 'watch' && w.data.disagree && entryWords(w).replaceAll('\u00a0', ' ')).toBe('Watch 17 of organism 88,938. A person said: it moved by itself. The instrument: 0 mm by its own force. They disagree.')
+  })
+
+  it('say of an answer that came too late that it does not count', () => {
+    const w = entry(465) as Extract<Entry, { kind: 'watch' }>
+    expect(entryWords({ ...w, data: { ...w.data, late: true } })).toMatch(/ They disagree\. The answer came too late to count\.$/)
+    expect(entryWords(w)).not.toContain('late')
+  })
+
+  it('are nobody\'s while there is only the secret of the day', () => {
+    const l = lots.answer as unknown as LogPage
+    const first = { ...l, total: 1, entries: l.entries.slice(1), look_days: [] }
+    expect(nobodyWrote(first)).toBe(true)
+    // More entries than the page shows: looks, or whatever is not on it.
+    expect(nobodyWrote(l)).toBe(false)
+    expect(nobodyWrote(page)).toBe(false)
+    expect(HEAD_ONE).toBe('{total} entry since {date}. Nothing is removed: corrections are new entries.')
+  })
+
+  it('do not promise looks in the file, and say when deleted words are still on a disk', () => {
+    expect(ABOUT_KEY).toContain('Nobody can tell whose they were, so they are not in the file.')
+    expect(deletedWords({ deleted: 0, cleared: false })).toBe('There were no words of yours in the log.')
+    const plain = 'The words of 3 entries are deleted. The entries stay, and the chain still holds.'
+    expect(deletedWords({ deleted: 3, cleared: true })).toBe(plain)
+    expect(deletedWords({ deleted: 3, cleared: null })).toBe(plain)
+    expect(deletedWords({ deleted: 3, cleared: false })).toMatch(/still holds\. Somebody was reading the log at that moment, so a file on the server's disk still has the words\./)
   })
 
   it('show a waiting note only to its writer', () => {
@@ -62,7 +100,7 @@ describe('the entries of the log', () => {
   })
 
   it('have the kinds, the header and the empty words of the plan', () => {
-    expect(Object.keys(KIND_WORDS)).toEqual(['look', 'watch', 'specimen', 'note', 'prediction', 'outcome', 'plan', 'result', 'test', 'correction'])
+    expect(Object.keys(KIND_WORDS)).toEqual(['lot', 'look', 'watch', 'specimen', 'note', 'prediction', 'outcome', 'plan', 'result', 'test', 'correction'])
     expect(HEAD).toBe('{total} entries since {date}. Nothing is removed: corrections are new entries.')
     expect(EMPTY).toBe('The log is empty. The first entry could be yours.')
     expect(LOG_AWAY).toBe('The log does not answer.')
@@ -94,12 +132,14 @@ describe('since you were last here', () => {
       [
         "3,800 were born and 904 died.",
         "Everyone here now comes from 55,921 of the 56,611 who were here when you left.",
+        "Organism 79,644 woke between tick 40,512 and tick 40,576.",
       ]
     `)
     expect(sinceWords(since(little)).map((s) => s.text)).toMatchInlineSnapshot(`
       [
         "686 were born and 230 died. Most deaths: old age, 82 %.",
         "Everyone here now comes from 58,830 of the 59,051 who were here when you left.",
+        "Organism 88,871, which you looked at or kept, now has 1 living and 2 dormant descendants.",
         "Little changed. That is a result too.",
       ]
     `)
@@ -119,8 +159,32 @@ describe('since you were last here', () => {
     const { followed } = since(fromZero)
     expect(followedWords(changedOne(followed)!)).toBe('Organism 2,442 died at tick 8,200. Its line has ended.')
     expect(followedWords(followed[1])).toBe('Organism 91 died at tick 8,200. 13 descendants live.')
+    // Its line goes on in dormant bodies too: "0 descendants live" alone would sound like its end.
+    const left = (living: number, dormant: number): string => followedWords({ ...followed[1], descendants: { ...followed[1].descendants, living, dormant } })
+    expect(left(0, 1)).toBe('Organism 91 died at tick 8,200. 1 descendant is left, dormant.')
+    expect(left(0, 4)).toBe('Organism 91 died at tick 8,200. 4 descendants are left, dormant.')
+    expect(left(1, 1)).toBe('Organism 91 died at tick 8,200. 1 living and 1 dormant descendants are left.')
     expect(changedOne(followed.slice(2))).toBeNull()
-    expect(followedWords({ ...followed[2], state: 'dormant' })).toBe('Organism 201 is dormant now. It has the same number and may wake.')
+    expect(followedWords({ ...followed[2], state: 'dormant' })).toBe('Organism 201 is dormant now. It keeps its number and may wake.')
+    expect(followedWords({ ...followed[2], state: 'awake', woke_between: [8192, 8256] })).toBe('Organism 201 woke between tick 8,192 and tick 8,256.')
+    // A server that does not say when.
+    expect(followedWords({ ...followed[2], state: 'awake', woke_between: null })).toBe('Organism 201 is awake again.')
+  })
+
+  it('says how the bodies of this browser do when nothing became of them', () => {
+    const { followed: [, , one] } = since(fromZero)
+    const body = (id: number, living: number, dormant: number, state: typeof one.state = 'awake'): typeof one =>
+      ({ ...one, id, state, changed: false, line_ended: false, descendants: { ...one.descendants, living, dormant } })
+    expect(sameWords([body(90_552, 0, 0), body(85_370, 505, 996, 'dormant')])).toBe('Of 2 bodies you looked at or kept, organism 85,370 has the most descendants now: 505 living and 996 dormant.')
+    expect(sameWords([body(85_370, 1, 0)])).toBe('Organism 85,370, which you looked at or kept, now has 1 living and 0 dormant descendants.')
+    expect(sameWords([body(90_552, 0, 0)])).toBe('Organism 90,552, which you looked at or kept, is still awake. It has no descendants so far.')
+    expect(sameWords([body(7, 0, 0, 'dead'), body(8, 0, 0, 'dormant')])).toBe('Organism 8, which you looked at or kept, is still dormant. It has no descendants so far.')
+    // Nothing is left of any of them, and that was so before.
+    expect(sameWords([body(7, 0, 0, 'dead')])).toBeNull()
+    expect(sameWords([])).toBeNull()
+    // News comes first.
+    expect(sinceWords({ ...since(fromZero), followed: [body(5, 9, 9), { ...body(6, 0, 0, 'dormant'), changed: true }] }).find((s) => s.rule === 'followed')?.text)
+      .toBe('Organism 6 is dormant now. It keeps its number and may wake.')
   })
 
   it('draws both columns to one scale and the lines only from the part that remains', () => {

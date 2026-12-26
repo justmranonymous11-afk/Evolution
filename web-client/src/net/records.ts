@@ -18,6 +18,9 @@ export type Got<T> =
   | { state: 'offline' }
   | { state: 'unreadable'; reason: string }
 
+/** Only a refusal, or a server without the address, says that nothing was stored of what was sent. */
+export const maybeStored = (got: Got<unknown>): boolean => got.state === 'offline' || got.state === 'unreadable'
+
 type Get = Address extends infer A ? A extends `GET ${string}` ? A : never : never
 type Words = Record<string, string | number>
 type Query = Record<string, string | number | null>

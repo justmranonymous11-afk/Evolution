@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   apart, barWords, countedWords, counting, directionWords, dotsOf, FLOOR, gainWords, hereWords, hollow, hollowWords, NONE_YET, openingWords, PASSED_TITLE, passedWords, passing,
-  type Question, reachOf, reasonsOf, repeatsOf, ruleWords, speedMet, speedWords, steeringMet, tableRows, TITLE, topOf, tried, unchangedWords, untestable,
+  notDrawn, type Question, reachOf, reasonsOf, repeatsOf, ruleWords, speedMet, speedWords, steeringMet, tableRows, TITLE, topOf, tried, unchangedWords, untestable,
 } from '../../src/sheets/question_model'
 import noTests from '../fixtures/observatory/question.no_tests.json'
 import nobodyFits from '../fixtures/observatory/question.nobody_fits.json'
@@ -75,6 +75,22 @@ describe('the chart', () => {
     const reasons = reasonsOf(rest)
     expect(reasons.map((r) => r.reason)).toEqual(['older_physics', 'older_way', 'variant'])
     expect(reasons.reduce((s, r) => s + r.tests.length, 0)).toBe(rest.length)
+  })
+
+  it('shows no repeat of a test that did not pass', () => {
+    const now = q(passedNow)
+    const failed = { ...now, tests: now.tests.map((t) => ({ ...t, reached_both: false })) }
+    expect(dotsOf(failed).dots.some((d) => d.kind === 'repeat')).toBe(false)
+  })
+
+  it('says how many tests have no mark in the chart', () => {
+    const rest = apart(q(tested))
+    const none = rest.slice(0, 2).map((t) => ({ ...t, speed_over_drift: null, steering_gain_mm: null, bodies: 0 }))
+    expect(notDrawn(rest)).toBeNull()
+    expect(notDrawn([...rest, ...none])).toBe('2 more tests have no values, because no body could be tested. They are in the table.')
+    expect(notDrawn(none.slice(1))).toBe('1 more test has no values, because no body could be tested. It is in the table.')
+    // Without values for another reason, which the page does not know.
+    expect(notDrawn([{ ...none[0], bodies: 5 }])).toBe('1 more test has no values. It is in the table.')
   })
 
   it('shows the repeats beside a test that passed', () => {

@@ -1,2 +1,2 @@
 {"_fixture":{"address":"GET /api/portrait/{world}/{tick}/{id}","status":200,"source":"p_0/canonical.sqlite","world":0,"tick":0,"made":null},
-"answer":{"world":0,"world_key":"934ad6cd6a719704","tick":0,"id":2,"state":"awake","cell":1,"generation":0,"genome_hash":"10836f598295a545","pigment_nm":660,"nodes":1,"body":{"length_mm":10.0,"parts":[{"at_mm":[0.0,0.0,0.0],"radius_mm":5.0,"parent":null,"tissue":[0.612,0.058,0.0,0.0,0.0,0.33,0.0,0.0]}]}}}
+"answer":{"world":0,"world_key":"934ad6cd6a719704","tick":0,"id":2,"state":"awake","cell":1,"generation":0,"genome_hash":"10836f598295a545","birth_genes":"recorded","pigment_nm":660,"nodes":1,"body":{"length_mm":10.0,"parts":[{"at_mm":[0.0,0.0,0.0],"radius_mm":5.0,"parent":null,"tissue":[0.612,0.058,0.0,0.0,0.0,0.33,0.0,0.0]}]}}}

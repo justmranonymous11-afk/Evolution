@@ -67,6 +67,8 @@ export class OrganismCard {
   private moved = ''
   private last: OrganismDetail | null = null
   private fate: Fate | null = null
+  /** Why there is no fate, when the server says so. */
+  private why = ''
   private world = 0
   private place: CardPlace | null = null
   /** Settles once the server's record is on the card or known to be unavailable. */
@@ -157,11 +159,12 @@ export class OrganismCard {
     this.live.set('Length', formatLength(bodyLength(c.nodes)), { key: 'organism_length', tick, id })
     this.live.set('Parts', String(c.parents.length), { key: 'organism_nodes', tick, id })
     this.live.set('Energy', percent(c.energy), { key: 'organism_energy', tick, id })
-    this.live.set('Gut fill', percent(c.gutFill))
+    this.live.set('Gut fill', percent(c.gutFill), { key: 'organism_gut_fill', tick, id })
     this.live.set('Depth', place.depthM > 0 ? formatLength(place.depthM, 3) : 'above water', { key: 'organism_depth', tick, id })
     const h = place.aboveBedM
     // The stream lets a body reach a little into the bed; say so rather than hide it.
-    this.live.set('Lowest point', h < -5e-4 ? `${formatLength(-h, 2)} into the bed` : h < 5e-4 ? 'on the bed' : `${formatLength(h, 2)} above the bed`)
+    this.live.set('Lowest point', h < -5e-4 ? `${formatLength(-h, 2)} into the bed` : h < 5e-4 ? 'on the bed' : `${formatLength(h, 2)} above the bed`,
+      { key: 'organism_lowest_point', tick, id })
     this.move()
     if (this.held) alike(this.held, this.root)?.focus({ preventScroll: true })
     this.held = null
@@ -222,6 +225,7 @@ export class OrganismCard {
     if (ticket !== this.request) return
     if (r.ok && r.value.state === 'awake') return
     const fate = r.ok ? r.value : null
+    this.why = !r.ok && r.refusal?.text_key === 'record_offline' ? ` ${r.refusal.text}` : ''
     // A question that was lost does not take back what is known already.
     if (this.gone && (fate === null || JSON.stringify(fate) === JSON.stringify(this.fate))) return
     this.goneTick = Math.max(this.place?.tick ?? 0, fate?.tick ?? 0)
@@ -236,7 +240,7 @@ export class OrganismCard {
     this.motion.replaceChildren()
     this.moved = ''
     this.root.classList.add('gone')
-    this.status.replaceChildren(...(this.fate ? fateLines(this.fate) : [`It is not awake any more.${this.kept}`]))
+    this.status.replaceChildren(...(this.fate ? fateLines(this.fate) : [`It is not awake any more.${this.why}${this.kept}`]))
   }
 
   /** The record changes every few seconds and the height all the time, so only the last sentence is written that often. */
@@ -266,12 +270,12 @@ export class OrganismCard {
       this.since.append('Alive since tick ', figure('organism_birth_tick', count(d.birth_tick), d.birth_tick, { about: { id: d.id } }))
     }
     r.set('Generation', count(d.generation), { key: 'organism_generation', tick: d.tick, id: d.id })
-    r.set('Parents', parents(d))
+    r.set('Parents', parents(d), { key: 'organism_parents', tick: d.tick, id: d.id })
     r.set('Body carbon', `${count(d.biomass)} \u00b5mol`, { key: 'organism_biomass', tick: d.tick, id: d.id })
     const [, mirror, rotational, branching] = d.phenotype
-    r.set('Mirror symmetry', percent(mirror))
-    r.set('Rotational symmetry', percent(rotational))
-    r.set('Side branches per part', branching.toFixed(2))
+    r.set('Mirror symmetry', percent(mirror), { key: 'organism_mirror_symmetry', tick: d.tick, id: d.id })
+    r.set('Rotational symmetry', percent(rotational), { key: 'organism_rotational_symmetry', tick: d.tick, id: d.id })
+    r.set('Side branches per part', branching.toFixed(2), { key: 'organism_side_branches', tick: d.tick, id: d.id })
     if (d.patho) {
       const hits = d.patho.infections.filter((i) => i !== null).length
       r.set('Infections', hits === 0 ? 'none' : String(hits), { key: 'organism_viral_load', tick: d.tick, id: d.id })

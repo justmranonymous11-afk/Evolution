@@ -342,6 +342,9 @@ Both corrections close a way in which a stroke that goes nowhere was paid. No co
   and 0.47. It is a gain for doing nothing. Without these bodies the gain of the driven ones is +18.1 % (se 2.0) and +20.4 % (se 4.3).
 
 ## Running since 2026-12-25, do not repeat
-Brief 5.3 is built, filtered and tested for selection (entry 8). Its runs from one cell (D) have not been started.
+Brief 5.3 is built, filtered, reviewed and tested for selection (entry 8). Its runs from one cell (D) have not been started.
+On the cloud machine since 2026-12-26 04:11 UTC: brief 5.2 with seed 20261224 at mutation rate 0.2 on `v21-r2`, to tick 80,000. Its twin at the normal rate
+exists (`w1_control`, to tick 302,144). It is also the comparison that brief 5.3 needs. If another computer has begun the same run, finish it: equal state
+hashes at equal ticks are a test of the machines.
 
-Free for another computer: brief 5.2 with seed 20261224 (both rates, to tick 80,000).
+Free for another computer: brief 5.2 with seed 20261222 (both rates, to tick 80,000).

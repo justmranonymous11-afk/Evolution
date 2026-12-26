@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { afloat, bestPatch, daySide, frameBody, frameScene } from '../src/app/framing'
+import { afloat, bestPatch, daySide, fitted, frameBody, frameScene, hasNeighbour } from '../src/app/framing'
 import { inFrame } from '../src/camera/pick'
 import type { CellCensus } from '../src/net/census'
 import { poseOf, toScreen } from '../src/camera/view'
@@ -34,6 +34,13 @@ describe('close-up of a body', () => {
     const tall = frameBody(surface, body(upright), [], sky)
     expect(tall.tilt).toBe(1.3)
     expect(flat.tilt).toBeLessThan(1.15)
+  })
+
+  it('knows whether another body lies beside one, so that the page has to say which it means', () => {
+    const beside = (x: number): Creature => ({ ...body(ring.map(([a, b, z]): V3 => [a + x, b, z])), id: 2n })
+    expect(hasNeighbour(surface, body(ring), [body(ring)], 0)).toBe(false)
+    expect(hasNeighbour(surface, body(ring), [beside(0.07)], 0)).toBe(true)
+    expect(hasNeighbour(surface, body(ring), [beside(0.4)], 0)).toBe(false)
   })
 
   it('stays low beside a bushy body and has the middle of its extent in the middle', () => {
@@ -74,6 +81,17 @@ describe('a body in a scene', () => {
     expect(at.x).toBeLessThan(1500)
     expect(at.y).toBeGreaterThan(50)
     expect(at.y).toBeLessThan(650)
+  })
+})
+
+describe('a body in a narrow window', () => {
+  it('is whole and in the middle, as on a telephone', () => {
+    const { share, shift } = fitted(0.52, [-1 / 3, 0.08], 390 / 844)
+    expect(shift).toEqual([0, 0.08])
+    // The radius in pixels against half the width.
+    expect(share * 844 / 2).toBeLessThan(390 / 2)
+    expect(fitted(0.2, [0, 0], 390 / 844).share).toBe(0.2)
+    expect(fitted(0.52, [-1 / 3, 0.08], 16 / 9)).toEqual({ share: 0.52, shift: [-1 / 3, 0.08] })
   })
 })
 

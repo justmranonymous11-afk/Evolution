@@ -86,7 +86,7 @@ export const hollow = (t: SwimTest): boolean => t.group_rule !== 1
 export const ruleWords = (t: SwimTest): string | null =>
   t.group_rule === null ? RULE_UNKNOWN : t.group_rule === 1 ? null : LOOSER
 
-export const worldName = (t: SwimTest): string => t.this_world ? 'This world' : `World ${t.seed}`
+export const worldName = (t: SwimTest): string => t.this_world ? 'This world' : `World with seed ${t.seed}`
 /** The same seed under other settings is another world. */
 export const worldOf = (t: SwimTest): string => `${t.seed}/${t.profile}`
 
@@ -129,7 +129,8 @@ export function dotsOf(q: Question): { dots: Dot[]; history: Dot[] } {
     for (const t of own) if (t !== last && t.reached_both) dots.push(dot(t, 'world'))
   }
   const past = here.filter((t) => !dots.some((d) => d.test === t)).map((t) => dot(t, 'past'))
-  const repeats = q.tests.filter((t) => t.counts_now && t.repeat_of !== null && has(t)).map((t) => dot(t, 'repeat'))
+  const passed = new Set(rows.filter((t) => t.reached_both).map((t) => t.id))
+  const repeats = q.tests.filter((t) => t.counts_now && t.repeat_of !== null && passed.has(t.repeat_of) && has(t)).map((t) => dot(t, 'repeat'))
   const history = here.map((t) => dots.find((d) => d.test === t) ?? past.find((d) => d.test === t) as Dot)
   return { dots: [...repeats, ...past, ...dots], history }
 }
@@ -145,6 +146,14 @@ export const untestable = (q: Question): SwimTest[] => {
 
 /** Tests that do not count now. They have a chart of their own. */
 export const apart = (q: Question): SwimTest[] => q.tests.filter((t) => !t.counts_now)
+
+/** The chart has no mark for a test without values, so it says how many there are. */
+export function notDrawn(tests: SwimTest[]): string | null {
+  const none = tests.filter((t) => !has(t))
+  if (none.length === 0) return null
+  const one = none.length === 1
+  return `${counted(none.length, 'more test')} ${one ? 'has' : 'have'} no values${none.every((t) => t.bodies === 0) ? ', because no body could be tested' : ''}. ${one ? 'It is' : 'They are'} in the table.`
+}
 
 const STEPS = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]
 /**
@@ -172,7 +181,7 @@ export const repeatsOf = (q: Question, id: string): SwimTest[] =>
 export const REASONS = {
   older_physics: 'Older physics',
   older_way: 'Older way of measuring',
-  variant: 'Side tests',
+  variant: 'Side tests and changed worlds',
   not_recorded: 'The score does not name its physics',
 } as const
 export type Reason = keyof typeof REASONS
