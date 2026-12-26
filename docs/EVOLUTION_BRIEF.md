@@ -194,6 +194,9 @@ the 3.58 young of a stroking biter 1.38 were eaten within the window.
 biters lose income and do not turn to unrelated prey (0 today). *Cost.* One day; 15 CPU minutes per arm. Useless without biters.
 
 ### 5.5 Finer food patches on the sea bed (small new physics)
+**Not to be built as a way to steering (2026-12-26, entry 10 of the rounds) [M].** Carried at 60 mm/s, bed eaters gain 38 % by going anywhere and 35 % by going to the best patch: finer patches would pay for moving, not
+for a direction. The prediction below is the old one.
+
 *Change.* `PATCH_COUNT` 16 to 256: 0.75 m patches to 0.19 m (`lib.rs` 929; `bed_patch_mask` 13383 has 16 bits and must grow; samplers 7156, 7201;
 checkpoint format). Same total stock.
 *Physical reason.* A resting body 4 cm long now eats everything within 0.56 m2, about 400 times its own footprint.
@@ -283,8 +286,8 @@ needs one or two threads and about 1 GB of memory.
    the time per 1,000 ticks of one world at 40,000 ticks.
 3. Check that the computer gives the same worlds: `run-world --seed 20261224 --profile v21-r2 --until-tick 10000`; the state hash must begin with
    `bda2d373ab4d`. If it does not, stop and report it: results from two computers could not be compared.
-4. First read what is already running in `docs/EVOLUTION_ROUNDS.md`. Run 5.2 with seed 20261224 beside your other work; the plain arm of 5.1 is done. Write 5.3 behind its switch meanwhile, first finding
-   out why surface bodies show slip.
+4. First read what is already running in `docs/EVOLUTION_ROUNDS.md`. State on 2026-12-26: 5.1, 5.2 (seeds 20261221 and 20261224) and 5.3 are done and closed, 5.5 is not to be built. Free: 5.2 with seed 20261222, both
+   rates, to tick 80,000. The repairs that follow from entry 10 are being built on the cloud machine; the many runs that test them need a computer with more cores.
 5. After every experiment add one entry to `docs/EVOLUTION_ROUNDS.md`: what was predicted here, what was measured, seeds, ticks, commit, command, and
    whether the stop rule fired. A failed prediction is entered in the same size as a success.
 6. New physics always sits behind a switch that is off by default; with the switch off the hashes in step 3 must not change.

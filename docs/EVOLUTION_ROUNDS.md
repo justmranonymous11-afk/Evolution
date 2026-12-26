@@ -546,6 +546,7 @@ gives a direction the +10 % that would show against the luck of families within 
 and does not let its bodies die. The steering tests with weight are single bodies in still water; the whole world agrees with them in A and B only.
 
 ## Running since 2026-12-25, do not repeat
-Nothing at the moment. The study of the swimmers of entry 9 is finished (entry 10); the experiment it proposes, dead bodies that stay where they fell, is free.
+Being built on the cloud machine since 2026-12-26 16:00 UTC (branches `wk9/*`, pushed when they are examined): repairs of the faults of entry 10, each behind its own switch, all off by default. Dead bodies stay where they
+fell; births at the limit of 8,192 bodies in a fair order; one law of falling for all bodies; the steering sign found with the real weight. Designs, marks and predictions come as entry 11, before any run.
 
 Free for another computer: brief 5.2 with seed 20261222 (both rates, to tick 80,000).
