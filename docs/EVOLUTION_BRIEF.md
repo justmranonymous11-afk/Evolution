@@ -160,7 +160,8 @@ is 1.5 and 8. **[C]** rough arithmetic, most of these lines die by chance.
 quarter at 40,000. *Cost.* 0.5 to 0.8 CPU hours per seed to 40,000, about 2 to 80,000.
 
 ### 5.3 Honest water renewal at the body surface (small new physics, one function)
-*Built 2026-12-25 with corrections, see entry 8 of `docs/EVOLUTION_ROUNDS.md`: it can pay at the surface, not on the bed, and it averages the speed over 4 s.*
+*Built 2026-12-25 with corrections, see entry 8 of `docs/EVOLUTION_ROUNDS.md`: it can pay at the surface, not on the bed, and it averages the speed over 4 s.
+Selection does not use it yet: confirmed in neither of two further starts (entry 8d).*
 *Change.* In `aquatic_sh_transport` (`lib.rs` 3906) replace `3.0 * slip.min(0.04) * bl_escape` by `sqrt(1 + slip / slip0)` as a factor on the
 still-water value, behind a new switch, and let the r2 branch (`aquatic_sh_transport_mode`, 3937) use it. Callers: 28622, 46982, 48386. `slip` is
 `fluid_slip_ms`, the speed relative to the water settled every tick from the real displacement, whatever caused it (32395, 34583). For anchored bodies

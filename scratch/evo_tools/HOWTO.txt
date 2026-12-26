@@ -8,6 +8,9 @@ Run cargo build --release inside this folder. WORLD is a .gnsz file; profile non
 - payoff travel WORLD PROFILE TICKS EVERY OUT.tsv: untouched world, how many bodies travel by paid strokes (at least 2 mm/s lasting); MODS as above.
 - payoff flip WORLD WARM STEPS: the same world goes on with and without the uptake of water renewal; income by class, against the mean factor.
 - payoff hash WORLD...: does a saved world load with the state hash it was saved with.
+- renewal_check: the water renewal law by a second route, LAW=renew (default), lid or none. cross WORLD WARM SKIP COUNT COMMAND OUT.tsv: the filter
+  with driven and undriven bodies in one world, an_check.py OUT.tsv...; exact WORLD WARM LIGHT: income of single bodies against the law, light LIGHT times stronger for one step; real WORLD
+  WARM TICKS COMMAND: is the way that is paid the way a body really goes.
 - payoff shift WORLD PROFILE KIND SIZE TICKS OUT.tsv: one single displacement (h, up, cell); an_shift.py BASE ARM....
 - payoff track WORLD PROFILE MODS TICKS none|even|odd OUTPREFIX: follows every body, strokes stopped in even or odd ids; an_mask.py OUTPREFIX.tsv.
   MODS flips single switches of the profile: none, slip, relief, area, slew, renew, lid, photon=3.5, mut=0.2, ...

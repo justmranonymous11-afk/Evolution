@@ -338,6 +338,10 @@ Both corrections close a way in which a stroke that goes nowhere was paid. No co
   comes from the law and not from the cure. On the bed of the fast world a gain is not shown. Weak strokes (command 0.3, law as in 8a): +2.5 % (se 2.4).
 - **The law is applied as written.** Income of single bodies in one ecology step against `v21-r2` from the same state, against the factor worked out by the second program: 2 worlds, 8,884
   bodies with enough income to tell, none off by more than rounding.
+- **Is the paid way the real way?** All muscular bodies stroking, 520 ticks, two worlds: over windows of 128 ticks the velocity the law sees was added up and compared with where the body
+  really went. At the surface and on the bed (24,843 windows) both agree: mean factor 1.0000, never more than 3.3 % too much, with and without strokes. In mid-water they differ in height only,
+  because eddies carry a body together with its water. That is no flow past the body and is rightly not counted.
+- **The swim test of the gate does not see the law.** It runs in still water with a fixed income, the same under `v21-r2` and `v21-r3`. So the law cannot lift a score by paying for speed there.
 - **Another gap, against swimmers.** Floating bodies that the current presses against such an edge (9 and 15 % of the floating ones that do not stroke) have a mean factor of 0.77 and 0.87, the others 0.41
   and 0.47. It is a gain for doing nothing. Without these bodies the gain of the driven ones is +18.1 % (se 2.0) and +20.4 % (se 4.3).
 
@@ -349,6 +353,37 @@ Both corrections close a way in which a stroke that goes nowhere was paid. No co
   bodies of the start, none of them with more than half of the travellers. The stop rule of entry 8 stays: 5.3 ends if `v21-r3` ends in both starts below 20 and below 1.5 times `v21-r2`.
 - **Added while the arms without the law were running, before any result with it.** The start of 8b at 80,000 once more under the corrected law, to see how much one run says.
 - **My forecast.** One start of two or none; a confirmation in both has a chance of about 10 % (a guess). Travellers that push against an edge are counted apart.
+- **Measured.** Travellers each 1,024 ticks; the mean leaves out the first sample, which is the start. "Families" are bodies of the start with travellers among their offspring.
+
+| start | arm | travellers | mean | end | families at the end (largest) | families in all samples | paid for strokes at the end | bodies at the end |
+|---|---|---|---|---|---|---|---|---|
+| 40,000 | `v21-r2` | 6, 18, 4, 8, 7, 14, 21, 6, 6 | 10.5 | 6 | 4 (2) | 47 | 98 | 8,192 |
+| 40,000 | cure alone | 6, 2, 5, 7, 2, 10, 12, 3, 16 | 7.1 | 16 | 15 (2) | 45 | 71 | 8,192 |
+| 40,000 | `v21-r3` | 9, 4, 11, 14, 11, 17, 16, 5, 13 | 11.4 | **13** | 11 (2) | 63 | 86 | 8,192 |
+| 160,000 | `v21-r2` | 1, 1, 6, 4, 5, 5, 2, 5, 0 | 3.5 | 0 | 0 (0) | 11 | 28 | 4,857 |
+| 160,000 | cure alone | 2, 1, 2, 6, 3, 3, 0, 4, 1 | 2.5 | 1 | 1 (1) | 11 | 29 | 4,884 |
+| 160,000 | `v21-r3` | 5, 6, 5, 11, 11, 15, 9, 14, 6 | 9.6 | **6** | 3 (3) | 14 | 82 | 3,970 |
+| 80,000 again | `v21-r3` | 16, 17, 13, 31, 33, 37, 43, 30, 33 | 29.6 | **33** | 5 (23) | 19 | 189 | 6,186 |
+
+- **Result: not confirmed, in neither start.** `v21-r3` ends with 13 and 6 travellers; 20 were asked for. From 40,000 it also ends below the cure alone. The stop rule does not fire by its
+  letter (13 is 2.2 times 6, and 6 is more than 0), but the count jumps between 4 and 21 under `v21-r2` alone, so one last sample says little. The means say: 1.1 times from 40,000, 2.7 times from 160,000.
+- **The fair start shows nothing.** From 40,000 the law costs no income (light +6 % against `v21-r2`), so hunger does not disturb the test, and there paid travel gains nothing. All three arms are at the
+  limit of 8,192 bodies there, which probably weakens selection of every kind.
+- **Where the law brings hunger, muscles hold on better.** From 160,000 the light income falls by 26 %, and bodies with muscle and nerve end at 94 against 28, but 40 of the 77
+  travellers counted there in all samples come from one body of the start.
+- **The start of 8b, again.** 33 travellers instead of 28, so the correction of 8c did not make that result. But it is the same world and again few families: 5, one of them with 23 of 33. By the marks above
+  (no family with more than half) it would not count as a confirmation. They lie on the bed, one is anchored. At the surface there were 21 at tick 83,585 (14 of all 31 had pushed against an edge) and none from 85,633 on.
+- **Travellers have no clear gain in young.** Young per body and 1,024 ticks, travellers against all others under `v21-r3`: 0.45 against 0.89, 0.55 against 0.46, 0.61 against 0.52. Under `v21-r2`: 0.75 against 0.66, 0.39 against 0.34.
+- **Swim score at the end** (`score-worlds`): 0.28, 0.26, 0.35 from 40,000; 0.24, 0.22, 0.21 from 160,000; 0.55 from 80,000. The gate asks for 3. No arm steers
+  towards light: the directed gain stays within 0.002 of zero.
+- **Checked.** The machine restarted in the middle of two arms; run again from the start, they gave the same rows as before, number for number.
+- **What it means.** The law is honest, and a full stroke pays its price at the surface. Selection does not use that yet: the first weak stroke earns 2 to 5 %, and few bodies stroke at all.
+- **Marks for D, written before any run from one cell.** Bodies that stroke (`strokes` in the series), mean from tick 40,001 to 80,000: 38 in the `v21-r2` twin of 20261221, 9 in that of 20261224, both at
+  rate 0.2. D counts for the law only if both `v21-r3` worlds have at least twice as many; the score of the gate is reported beside it. My forecast: 15 % that both do, 5 % that a score of 3 is seen (guesses).
+- **Are the runs from one cell worth their time?** Yes, once and only to 80,000: two to four hours each on one core, both twins exist, and it is the only test without the hunger of worlds that grew up under
+  the old uptake. If D misses its marks, 5.3 should be closed.
+- **What to look at in D first.** The `v21-r2` twin of 20261224 had a wave of strokes by itself: 306 bodies at tick 25,600, still 24 at 40,960 (swim score 2.30 at 40,000, away from the light), 4 at 45,056.
+  Does the law hold that wave? The same question can be asked cheaper with step C from its stored world at 40,000 (about 40 minutes for three arms; not done).
 
 ## Running since 2026-12-25, do not repeat
 Brief 5.3 is built, filtered, reviewed and tested for selection (entry 8). Its runs from one cell (D) have not been started.
