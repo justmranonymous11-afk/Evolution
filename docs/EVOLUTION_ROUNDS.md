@@ -421,6 +421,6 @@ Both corrections close a way in which a stroke that goes nowhere was paid. No co
 ## Running since 2026-12-25, do not repeat
 On the cloud machine since 2026-12-26 06:57 UTC: brief 5.3, step D (entry 8d has the commands and the marks, which stand as written there): `v21-r3` at rate 0.2 from one cell to tick 80,000,
 seeds 20261221 and 20261224.
-On the cloud machine since 2026-12-26 07:05 UTC: `r2_s24_wave` (entry 9).
+On the cloud machine since 2026-12-26 06:57 UTC: `r2_s24_wave` (entry 9).
 
 Free for another computer: brief 5.2 with seed 20261222 (both rates, to tick 80,000).
