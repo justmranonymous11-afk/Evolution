@@ -274,15 +274,45 @@ Everything down to "Measured" was fixed before the law ran once. All forecasts a
   bodies (2,974) earn 0.428 of the old income; the mean of their factors is 0.434. The law is applied as written. (2) The forecast of +50 used an
   imitation of the cure. The same sum on the movements of the engine's own cure gives +39 % (the second world +17). (3) The law is hard on floaters at rest: 31 % of them
   die in the 512 ticks, 18 % of the driven ones, and the ones that die have the least flow (0.93 against 1.28 mm/s). Counting only bodies that lived makes the driven
-  look less good. On the bodies that lived, the sum gives +25 % and the engine +19 %. With the dead counted for the time they lived the gain is +33.7 % (se 6.9)
-  and +16.5 % (se 2.4). No error was found; the forecast was too high.
+  look less good. On the bodies that lived, the sum gives +25 % and the engine +19 %. With the dead counted for the time they lived (a count
+  added after the result was seen) the gain is +33.7 % (se 6.9) and +16.5 % (se 2.4). No error was found; the forecast was too high.
 - **Cure alone.** Floating muscular bodies are at the surface 43 and 50 % of the time (9 and 10 % before; forecast 12 to about 45 %). Income of floaters
   -3.3 % (se 0.4) and -1.7 % (se 0.5), all free bodies +0.4 and +1.2 % (forecast: less than 3 %; the first floater figure misses it by a little). Driven floaters gain nothing under the cure alone: -0.3 % (se 1.0)
   and -1.2 % (se 0.4). So the gain comes from the law.
 - **The price of the law.** Light income of all free bodies against `v21-r2` over the 512 ticks, deaths included: 0.96 (80k), 0.88 (40k), 0.76 (20261224, 40k), 0.65 (200k)
   and 0.56 (fast world). These worlds grew under the old uptake and now go hungry.
+- **Young, 2,048 counted ticks.** Driven floaters have 180 young against 39 (fast world, 80k) and 469 against 333 (141 %, se 19). Net income +21.2 % (se 4.4)
+  and +14.6 % (se 3.0). Few bodies live that long under the law: a third of the undriven floaters.
+- **Weak strokes** (command 0.3 instead of 3; off-line sums +16 and +9 %): +3.6 % (se 2.4) and +4.6 % (se 1.2). The first weak stroke earns little.
+- **Stop rules of A.** Not fired: both worlds are above +10 %, and driven floaters have more young, not fewer. The second world is only 1.9 standard errors above the bar.
+
+### 8b. Measured: selection (C), 8,192 ticks, 2026-12-25
+- **Command.** `MODS=none|lid|renew payoff travel WORLD none 8192 1024 OUT.tsv`; starts are the world of entry 3 at 80,000 and at 200,000 (rate 0.2). Nothing is driven here.
+
+| arm | travellers each 1,024 ticks, start at 80k | bodies at the end | start at 200k | bodies at the end |
+|---|---|---|---|---|
+| `v21-r2` | 11, 7, 5, 7, 3, 2, 3, 2, **4** | 6,333 | 0 in all samples, **0** | 5,695 |
+| cure alone | 13, 8, 1, 5, 9, 3, 3, 9, **15** | 6,454 | 0, 0, 0, 0, 1, 1, 2, 1, **0** | 5,678 |
+| `v21-r3` | 15, 17, 20, 30, 34, 60, 45, 40, **28** | 6,331 | 0, 1, 0, 0, 0, 0, 0, 0, **1** | 4,240 |
+
+- **Result.** The stop rule needs a failure in both starts. It did not fire: from 80k the law ends with 28 travellers against 4 (7 times), and 196 bodies paid for
+  strokes against 40. From 200k there was nothing to select: no traveller at the start, none came.
+- **But not where the filter pointed.** All 28 live on the bed. Those at the surface died out (3, 5, 2, 7, 2, 1, 0, 0, 0). So the claim for floating bodies is not confirmed by
+  selection. In this world driven bed bodies travel 7 mm/s, ten times more than in the normal worlds, and there the bed pays too (+10.6 %).
+- **Few families.** The 28 come from 4 bodies of the start, 20 of them from one (48 of 60 at the peak). The number falls since tick 85,633. One family that does well by chance would look
+  much the same; one world and one run cannot tell.
+- **Part of it is the cure.** The cure alone ends with 15.
+- **Not yet animals that swim.** `score-worlds` at the end: v_ratio 0.06 (`v21-r2`), 0.10 (cure), 0.11 (`v21-r3`); the gate asks for 3. No body was eaten under the law.
+- **What it means.** The law makes an honest full stroke pay, at the surface and on the bed of one world, and it does not feed a stroke that goes nowhere. It
+  is not a proof that swimming evolves. The chance given beforehand to a pass was 25 %; this is the weakest kind of pass, one start of two.
+- **Next.** Cheap first: C again from another start (tick 60,000 or 70,000 of the same world, or another seed), to see whether more than one family gains. Then D, from one
+  cell to 80,000 ticks at rate 0.2, seeds 20261221 (its `v21-r2` twin exists, entry 3) and 20261224 (its twin at 0.2 must be run too):
+  `run-world --seed 20261221 --profile v21-r3 --mutation-rate 0.2 --until-tick 80000 --threads 1 --save-every 4096 --sample-every 1024 --score-every 20000`.
+- **Limits.** One seed for the floaters and for C. The worlds grew without the law and lose 4 to 44 % of their light income when it starts, so C mixes hunger
+  with selection. A new measured gap: a body of pure fat (16 % above the water) lags behind the water by 3.6 mm/s and gets that flow for nothing; at
+  1,008 kg/m3 it is 0.8 mm/s.
 
 ## Running since 2026-12-25, do not repeat
-On the cloud machine since 14:08 UTC: brief 5.3 (design, switch and filter; its long runs follow only if the filter passes).
+Brief 5.3 is built, filtered and tested for selection (entry 8). Its runs from one cell (D) have not been started.
 
 Free for another computer: brief 5.2 with seed 20261224 (both rates, to tick 80,000).
