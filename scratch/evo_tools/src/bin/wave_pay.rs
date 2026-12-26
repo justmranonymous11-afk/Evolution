@@ -275,6 +275,27 @@ fn sink(path: &str, ticks: u64, out: &str) -> anyhow::Result<()> {
     println!("{out} done"); Ok(())
 }
 
+/// Who takes the light from the swimmers? Bodies end by the engine's old-age rule, 16 ticks later the light at the swimmers that are left is read:
+/// nobody ends, all others of their cells end (others), or all swimmers of the cell but one (kinN keeps the Nth). Small world advised (FOCUS).
+fn shade(path: &str, out: &str) -> anyhow::Result<()> {
+    let mut w0 = load(path, "none")?; focus(&mut w0)?; for _ in 0..8 { w0.step().map_err(E::msg)?; }
+    let mut home: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+    for o in &w0.life.organisms { if stroker(o) && chosen(o) { home.entry(o.cell).or_default().push(o.id); } }
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out)?); writeln!(f, "arm\tid\tcell\tpar\tdepth\tcrowd")?;
+    let most = home.values().map(Vec::len).max().unwrap_or(0);
+    let mut arms: Vec<(String, Box<dyn Fn(&Organism) -> bool>)> = vec![("nobody".into(), Box::new(|_: &Organism| false))];
+    let h = home.clone(); arms.push(("others".into(), Box::new(move |o: &Organism| h.get(&o.cell).is_some_and(|v| !v.contains(&o.id)))));
+    for n in 0..most { let h = home.clone(); arms.push((format!("kin{n}"), Box::new(move |o: &Organism| h.get(&o.cell).is_some_and(|v| v.contains(&o.id) && v[n % v.len()] != o.id)))); }
+    for (name, ends) in &arms {
+        let mut w = w0.clone(); for o in &mut w.life.organisms { if ends(o) { o.set_senescence_load_ppm(sim_life::SENESCENCE_D_MAX); } }
+        for _ in 0..16 { w.step().map_err(E::msg)?; }
+        let mut n: HashMap<usize, u32> = HashMap::new(); for o in &w.life.organisms { *n.entry(o.cell).or_default() += 1; }
+        for (i, o) in w.life.organisms.iter().enumerate() { if home.values().any(|v| v.contains(&o.id)) {
+            writeln!(f, "{name}\t{}\t{}\t{:.5}\t{:.4}\t{}", o.id, o.cell, w.life.organism_local_par_3d(i, w.env_buf()), w.env_buf()[o.cell].sea_level_m - o.position[2], n[&o.cell])?; } }
+    }
+    Ok(())
+}
+
 /// The whole world under one treatment. One line every EVERY ticks. 
 fn forward(path: &str, k: K, ticks: u64, every: u64, out: &str) -> anyhow::Result<()> {
     let mut w = load(path, "none")?; focus(&mut w)?; jolt(&mut w)?;
@@ -319,6 +340,7 @@ fn main() -> anyhow::Result<()> {
         "cross" => cross(&a[2], &a[3], a[4].parse()?, &list(&a[5])?, a[6].parse()?, &a[7].split(',').map(kind).collect::<anyhow::Result<Vec<_>>>()?, &a[8]),
         "check" => check(&a[2], a[3].parse()?),
         "sink" => sink(&a[2], a[3].parse()?, &a[4]),
+        "shade" => shade(&a[2], &a[3]),
         "replay" => replay(&a[2], &a[3], a[4].parse()?, a[5].parse()?, &a[6]),
         "forward" => forward(&a[2], kind(&a[3])?, a[4].parse()?, a[5].parse()?, &a[6]),
         _ => anyhow::bail!("mode"),
