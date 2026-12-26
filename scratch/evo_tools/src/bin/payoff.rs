@@ -362,13 +362,14 @@ fn travel(path: &str, profile: &str, ticks: u64, every: u64, out: &str) -> anyho
     struct T { v: [f64; 3], n: f64, cell: usize, paid: u64 }
     let mut m: HashMap<u64, T> = HashMap::new();
     let mut births: HashMap<u64, u32> = HashMap::new();
+    let mut root: HashMap<u64, u64> = HashMap::new(); // body -> its ancestor (mother line) among the bodies of the start
     let mut f = std::fs::File::create(out)?;
-    writeln!(f, "tick\tbodies\tbiomass\tfixed\tsurface\tbed\tanchored\tmid\tmuscle_nerve\tpaid512\ttravellers\ttrav_surface\ttrav_bed\ttrav_anchored\ttrav_young\tother_young\teaten")?;
+    writeln!(f, "tick\tbodies\tbiomass\tfixed\tsurface\tbed\tanchored\tmid\tmuscle_nerve\tpaid512\ttravellers\ttrav_surface\ttrav_bed\ttrav_anchored\ttrav_young\tother_young\teaten\ttrav_founders\ttrav_largest_family")?;
     let end = w.tick + 512 + ticks;
     while w.tick < end {
         w.step().map_err(anyhow::Error::msg)?;
         let now = w.tick;
-        for x in &w.life.last_step_births { for p in [x.parent_a, x.parent_b] { *births.entry(p).or_default() += 1; } }
+        for x in &w.life.last_step_births { for p in [x.parent_a, x.parent_b] { *births.entry(p).or_default() += 1; } let a = root.get(&x.parent_a).copied().unwrap_or(x.parent_a); root.insert(x.child_id, a); }
         let mut paid: BTreeSet<u64> = BTreeSet::new();
         for x in &w.life.last_step_paid_strokes { if x.paid_uj > 0 { paid.insert(x.org_id); } }
         for o in &w.life.organisms {
@@ -382,16 +383,17 @@ fn travel(path: &str, profile: &str, ticks: u64, every: u64, out: &str) -> anyho
         let live: BTreeSet<u64> = w.life.organisms.iter().map(|o| o.id).collect();
         m.retain(|id, _| live.contains(id));
         let (mut c, mut tc, mut mn, mut ps, mut tr, mut ty, mut oy) = ([0u32; 4], [0u32; 4], 0u32, 0u32, 0u32, 0u32, 0u32);
+        let mut fam: BTreeMap<u64, u32> = BTreeMap::new();
         for o in &w.life.organisms {
             let e = &w.env_buf()[o.cell]; if o.land.is_some() { continue; }
             let k = if o.sessile_anchored { 2 } else if e.sea_level_m - high_z(o) < 1e-4 { 0 } else if low_z(o) - e.elevation_m < 1e-5 { 1 } else { 3 };
             let t = &m[&o.id]; let p = t.paid > 0 && now - t.paid < 512; let y = births.get(&o.id).copied().unwrap_or(0);
             c[k] += 1; mn += u32::from(o.expr.muscle > 0.02 && o.expr.neural > 0.02 && o.nodes > 1); ps += u32::from(p);
-            if p && k != 3 && len3(t.v) >= 0.002 { tr += 1; tc[k] += 1; ty += y; } else { oy += y; }
+            if p && k != 3 && len3(t.v) >= 0.002 { tr += 1; tc[k] += 1; ty += y; *fam.entry(root.get(&o.id).copied().unwrap_or(o.id)).or_insert(0u32) += 1; } else { oy += y; }
         }
         births.clear();
-        writeln!(f, "{now}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{mn}\t{ps}\t{tr}\t{}\t{}\t{}\t{ty}\t{oy}\t{}", w.life.organisms.len(), w.life.organisms.iter().map(|o| o.biomass).sum::<i64>(),
-            w.life.gross_fixed, c[0], c[1], c[2], c[3], tc[0], tc[1], tc[2], w.life.predation_deaths)?;
+        writeln!(f, "{now}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{mn}\t{ps}\t{tr}\t{}\t{}\t{}\t{ty}\t{oy}\t{}\t{}\t{}", w.life.organisms.len(), w.life.organisms.iter().map(|o| o.biomass).sum::<i64>(),
+            w.life.gross_fixed, c[0], c[1], c[2], c[3], tc[0], tc[1], tc[2], w.life.predation_deaths, fam.len(), fam.values().max().copied().unwrap_or(0))?;
     }
     std::fs::write(format!("{out}.gnsz"), world_server::history::pack(&w)?.1)?;
     Ok(())
