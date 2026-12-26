@@ -7,12 +7,14 @@ use std::io::Write;
 type E = anyhow::Error;
 const DT: f64 = 1.0 / 32.0;
 
-/// limp: no stroke, and the muscle of the working body is 0 (genes, weight and other tissue stay).
+/// limp, m19, m21: no stroke, and the muscle of the working body is 0, 0.019 or 0.021 (genes, weight and other tissue stay). The engine moves a body by another law above 0.02.
 /// Treatments. paid: as the engine does it. none: no stroke and no price. free: strokes, the price is given back. price: no stroke, the price is taken.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum K { Paid, None, Free, Price, Limp }
-fn kind(s: &str) -> anyhow::Result<K> { Ok(match s { "paid" => K::Paid, "none" => K::None, "free" => K::Free, "price" => K::Price, "limp" => K::Limp, _ => anyhow::bail!("treatment {s}") }) }
-fn kname(k: K) -> &'static str { match k { K::Paid => "paid", K::None => "none", K::Free => "free", K::Price => "price", K::Limp => "limp" } }
+enum K { Paid, None, Free, Price, Limp, M19, M21 }
+/// The muscle a treatment puts into the working body, if it does.
+fn set_to(k: Option<&K>) -> Option<f64> { match k { Some(K::Limp) => Some(0.0), Some(K::M19) => Some(0.019), Some(K::M21) => Some(0.021), _ => None } }
+fn kind(s: &str) -> anyhow::Result<K> { Ok(match s { "paid" => K::Paid, "none" => K::None, "free" => K::Free, "price" => K::Price, "limp" => K::Limp, "m19" => K::M19, "m21" => K::M21, _ => anyhow::bail!("treatment {s}") }) }
+fn kname(k: K) -> &'static str { match k { K::Paid => "paid", K::None => "none", K::Free => "free", K::Price => "price", K::Limp => "limp", K::M19 => "m19", K::M21 => "m21" } }
 
 /// MODS: none, or a comma list of rate=0.2 (mutation), r2 (uptake of v21-r2 with the cure of the mixing at the surface), renew (law on).
 fn load(path: &str, mods: &str) -> anyhow::Result<World> {
@@ -117,9 +119,9 @@ fn cross(path: &str, mods: &str, warm: u64, times: &[u64], split: u64, kinds: &[
         let mut r: BTreeMap<u64, R> = BTreeMap::new();
         for o in &w.life.organisms { if want.binary_search(&o.id).is_ok() { let ox = o.oxidized + o.fermented;
             r.insert(o.id, R { cell0: o.cell, fx0: o.fixed, ig0: o.ingested, ox0: ox, fx: o.fixed, ig: o.ingested, ox, pc: o.cell, cells: 1, dead: -1, ..R::default() }); } }
-        let still = |kd: &HashMap<u64, K>| -> Vec<u64> { kd.iter().filter(|(_, k)| matches!(k, K::None | K::Price | K::Limp)).map(|(i, _)| *i).collect() };
+        let still = |kd: &HashMap<u64, K>| -> Vec<u64> { kd.iter().filter(|(_, k)| matches!(k, K::None | K::Price | K::Limp | K::M19 | K::M21)).map(|(i, _)| *i).collect() };
         w.life.actuator_mask_diag = ActuatorMaskDiag::new_suppress_listed(still(&kd));
-        for o in &mut w.life.organisms { if kd.get(&o.id) == Some(&K::Limp) { o.expr.muscle = 0.0; } }
+        for o in &mut w.life.organisms { if let Some(m) = set_to(kd.get(&o.id)) { o.expr.muscle = m; } }
         let end = *times.last().unwrap(); let (d0, b0) = (w.life.deaths, w.life.births);
         for t in 1..=end {
             w.step().map_err(E::msg)?;
@@ -129,7 +131,7 @@ fn cross(path: &str, mods: &str, warm: u64, times: &[u64], split: u64, kinds: &[
             for o in &mut w.life.organisms { match kd.get(&o.id) {
                 Some(K::Price) => { let (p, next) = price_of(o, o.atp_uj, o.stroke_prepaid_uj()); o.set_stroke_prepaid_uj(next);
                     if p > 0 { o.atp_uj -= p; age(o, p); back += p as i128; if let Some(x) = r.get_mut(&o.id) { x.taken += p; } } }
-                Some(K::Limp) => o.expr.muscle = 0.0,
+                k @ Some(K::Limp | K::M19 | K::M21) => o.expr.muscle = set_to(k).unwrap_or(0.0),
                 Some(K::Free) => if let Some(&p) = paid.get(&o.id) { o.atp_uj += p; age(o, -p); back -= p as i128; },
                 _ => {} } }
             w.life.spent_uj += back;
@@ -141,7 +143,7 @@ fn cross(path: &str, mods: &str, warm: u64, times: &[u64], split: u64, kinds: &[
                     for p in [x.parent_a, x.parent_b] { if let Some(z) = r.get_mut(&p) { z.births += 1; } }
                 }
                 w.life.actuator_mask_diag = ActuatorMaskDiag::new_suppress_listed(still(&kd));
-                for o in &mut w.life.organisms { if o.birth_tick + 1 >= w.tick && kd.get(&o.id) == Some(&K::Limp) { o.expr.muscle = 0.0; } }
+                for o in &mut w.life.organisms { if o.birth_tick + 1 >= w.tick { if let Some(m) = set_to(kd.get(&o.id)) { o.expr.muscle = m; } } }
             }
             if w.tick % 8 == 0 { for id in &w.life.last_step_cap_denied { if let Some(z) = r.get_mut(id) { z.denied += 1; } } }
             for d in w.life.recent_deaths.iter().rev().take_while(|d| d.tick + 2 >= w.tick).chain(w.life.pending_deaths.iter()) { if let Some(z) = r.get_mut(&d.id) { z.dead = d.cause as i32; } }
@@ -276,25 +278,30 @@ fn sink(path: &str, ticks: u64, out: &str) -> anyhow::Result<()> {
 /// The whole world under one treatment. One line every EVERY ticks. 
 fn forward(path: &str, k: K, ticks: u64, every: u64, out: &str) -> anyhow::Result<()> {
     let mut w = load(path, "none")?; focus(&mut w)?; jolt(&mut w)?;
-    if matches!(k, K::None | K::Price) { w.life.disable_actuator_strokes_diag = true; }
+    if matches!(k, K::None | K::Price | K::Limp | K::M21) { w.life.disable_actuator_strokes_diag = true; }
     let mut start: Vec<u64> = w.life.organisms.iter().filter(|o| chosen(o)).map(|o| o.id).collect(); start.sort_unstable();
     let mut root: HashMap<u64, u64> = w.life.organisms.iter().map(|o| (o.id, if chosen(o) { o.id } else { 0 })).collect();
+    // the stock: nerve and command but no muscle at the start, and all they bear
+    let mut stock: std::collections::HashSet<u64> = w.life.organisms.iter().filter(|o| silent(o)).map(|o| o.id).collect(); let stock0 = stock.len();
+    // m21: no strokes and at least muscle 0.021 in every body of several parts; limp: no strokes and no muscle in any
+    let level = |w: &mut World| for o in &mut w.life.organisms { if o.nodes > 1 { match k { K::Limp => o.expr.muscle = 0.0, K::M21 => o.expr.muscle = o.expr.muscle.max(0.021), _ => {} } } };
+    level(&mut w);
     let mut f = std::fs::File::create(out)?;
-    writeln!(f, "tick\tbodies\tbiomass\tstrokers\tseries_strokers\tcarriers\tfamily\tfamily_carriers\tfamily_bio\tstart_alive\tborn\tdied\tpaid\tstrokes\tfounders")?;
+    writeln!(f, "tick\tbodies\tbiomass\tstrokers\tseries_strokers\tcarriers\tfamily\tfamily_carriers\tfamily_bio\tstart_alive\tborn\tdied\tpaid\tstrokes\tstock_start\tstock\tfounders")?;
     let (mut born, mut paid, mut ns) = (0u64, 0i64, 0u64); let end = w.tick + ticks;
     loop {
         if (end - w.tick) % every == 0 {
             let mut c = [0u64; 8]; let mut bio = 0i64; let mut tot = 0i64; let mut fo: BTreeMap<u64, u32> = BTreeMap::new();
             for o in &w.life.organisms { let fam = root.get(&o.id).copied().unwrap_or(0) != 0; tot += o.biomass;
                 c[0] += u64::from(stroker(o)); c[1] += u64::from(stroker(o) && o.nodes > 2 && !o.sessile_anchored); c[2] += u64::from(carrier(o)); c[3] += u64::from(fam); c[4] += u64::from(fam && carrier(o)); if fam { bio += o.biomass; *fo.entry(root[&o.id]).or_default() += 1; } c[5] += u64::from(start.binary_search(&o.id).is_ok()); }
-            writeln!(f, "{}\t{}\t{tot}\t{}\t{}\t{}\t{}\t{}\t{bio}\t{}\t{born}\t{}\t{paid}\t{ns}\t{}", w.tick, w.life.organisms.len(), c[0], c[1], c[2], c[3], c[4], c[5], start.len() as u64 + born - c[3], fo.iter().map(|(a, n)| format!("{a}:{n}")).collect::<Vec<_>>().join(" "))?; f.flush()?;
+            writeln!(f, "{}\t{}\t{tot}\t{}\t{}\t{}\t{}\t{}\t{bio}\t{}\t{born}\t{}\t{paid}\t{ns}\t{stock0}\t{}\t{}", w.tick, w.life.organisms.len(), c[0], c[1], c[2], c[3], c[4], c[5], start.len() as u64 + born - c[3], w.life.organisms.iter().filter(|o| stock.contains(&o.id)).count(), fo.iter().map(|(a, n)| format!("{a}:{n}")).collect::<Vec<_>>().join(" "))?; f.flush()?;
         }
         if w.tick >= end { break; }
         w.step().map_err(E::msg)?;
-        for x in &w.life.last_step_births { let a = root.get(&x.parent_a).copied().unwrap_or(0); root.insert(x.child_id, a); born += u64::from(a != 0); }
+        for x in &w.life.last_step_births { let a = root.get(&x.parent_a).copied().unwrap_or(0); root.insert(x.child_id, a); if stock.contains(&x.parent_a) { stock.insert(x.child_id); } born += u64::from(a != 0); }
         let p: HashMap<u64, i64> = w.life.last_step_paid_strokes.iter().map(|x| (x.org_id, x.paid_uj)).collect();
         ns += p.len() as u64; paid += p.values().sum::<i64>();
-        let mut back = 0i128;
+        level(&mut w); let mut back = 0i128;
         for o in &mut w.life.organisms { match k {
             K::Free => if let Some(&p) = p.get(&o.id) { o.atp_uj += p; age(o, -p); back -= p as i128; },
             K::Price => { let (p, next) = price_of(o, o.atp_uj, o.stroke_prepaid_uj()); o.set_stroke_prepaid_uj(next); if p > 0 { o.atp_uj -= p; age(o, p); back += p as i128; paid += p; ns += 1; } }
