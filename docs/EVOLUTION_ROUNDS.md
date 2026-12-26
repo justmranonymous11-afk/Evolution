@@ -430,17 +430,120 @@ Both corrections close a way in which a stroke that goes nowhere was paid. No co
 | 60,000 | 0.04 | 0.62 | -0.06 mm | 4 of 8 | 32, looser group |
 | 80,000 | 0.03 | 0.43 | 0.00 mm | 4 of 8 | 32, looser group |
 
-- **Result.** A wave of swimmers rose by itself and broke. 306 of 8,192 bodies paid for strokes at tick 25,600, three times as many as at any tick of the other seed, and 50 were left at tick 32,768. The
-  strokers fell before the living carbon did (it halves between 32,768 and 36,864, a cause known from entry 4), so hunger of the whole world is not the first cause.
+- **Result.** A wave of slow strokers rose by itself and broke, and a small fast group followed it. 306 of 8,192 bodies paid for strokes at tick 25,600, three times as many as at any tick of the other seed, and 50 were left at tick 32,768. The
+  strokers fell before the living carbon did (it halves between 32,768 and 36,864, a cause known from entry 4), so the halving is not the first cause.
 - **Correction, 2026-12-26 08:30: the wave and the fast group are two things.** The same stretch was computed again with a score every 5,120 ticks (`r2_s24_wave`; the state at tick 40,000 is the same, bit for bit).
   The bodies of the wave were slow, and few of them pass the entry conditions of the test: 0.40 at 15,360 (9 bodies), 0.48 at 25,600 (8 bodies), 0.39 at 30,720 (11), 0.09 at 35,840 (4). The number of strokers
   fell to 7 at tick 37,376 and rose again to 34 at 39,424. That second, small group is the fast one: 2.38 at 40,000 (27 bodies) and 2.12 at 40,960 (17 bodies, best body 3.05). 4 strokers were left at 45,056.
-- **The fast group is close to the bar of 3 and steers away from food**, in all 8 directions, by 21 mm at 40,000 and by 15 mm at 40,960. The slow bodies of the wave have a negative gain too. So have the 32 bodies
-  of the world of entry 8 under `v21-r3` at tick 20,000 (0.73, best body 4.03, -2.3 mm, 0 of 8). Whether that is a sense that works and points the wrong way, or something else, is not known yet.
-- **Open, being studied.** Who were they, did strokes pay them, what ended the two groups, and why do they steer away? States every 2,560 ticks are being computed for it.
+- **The fast group is close to the bar of 3 and steers away from food**, in all 8 directions, by 21 mm at 40,000 and by 15 mm at 40,960. So have the 32 bodies of the world of entry 8 under `v21-r3` at tick 20,000
+  (0.73, best body 4.03, -2.3 mm, 0 of 8). The slightly negative gain at 25,600 is not the wave's: it is one single body (-8.6 mm) of the line from which the fast group came later; the wave's own bodies score 0.
+- **Answered in entry 10:** who they were, whether strokes paid them, what ended the two groups, and why they steer away. They are three separate families, and only the fast group steers at all.
 - **Limits.** One run. It has another mutation rate than the present physics, so its scores do not count for the question.
 
+## 10. Who the swimmers were, what ended them, and why nobody steers (worlds of entries 8 and 9), 2026-12-26
+- **Question.** Who were the strokers of entry 9, did strokes pay them, what ended them, why does the fast group steer away from food, and what follows for the next step?
+- **How.** Stored states of three worlds at the fast mutation rate; two runs computed again with every birth written down (state hashes equal to the first runs). No change to the engine. Tools: `wave_who`, `wave_pay`,
+  `wave_steer`, `wave_next`, and `wave_refute`, written to break the results of the first three. What it broke is listed below.
+
+**Who they were.** Three families, each from ONE birth. New first strokers arise all the time (177 origins in the first 41,000 ticks of 20261224, 262 in 20261221), but only these three became large groups.
+
+| group | world | founder, tick | share of the strokers | body | where | end point after 8 s against a still twin | price per tick |
+|---|---|---|---|---|---|---|---|
+| A, the wave | 20261224, 20,480 to 30,720 | 28283, 16,352 | 69 to 89 % | 5 parts, muscle 0.06, nerve 0.015 | 62 to 82 % on the bed | 0.2 to 2 mm | 5 to 26 uJ |
+| B, the fast group | same, 38,400 to 40,960 | 113931, 36,760 | 67 to 81 % | 7 parts, muscle 0.19, nerve 0.14 | 71 to 94 % in mid-water | 49 to 78 mm | 790 to 1,210 uJ |
+| C, `v21-r3` | 20261221, 14,336 to 25,600 | 54144, 11,736 | 59 to 82 % | 7 to 13 parts, muscle 0.035, nerve 0.07 | 76 to 94 % in mid-water | 1 to 2 mm | 4 to 13 uJ |
+
+- B does not come from the wave: no gene of A's founder is found in it. Its line was there beside the wave, as single bodies.
+- **How a body comes to stroke.** Muscle, nerve and drive are needed together. About a quarter of all bodies carry two of the three and pay nothing for it; one mutation adds the last one (0.25 to 0.31 % of the births of
+  parents that lack only the nerve). So the way in is open. What is rare is a family that lasts.
+
+**Did strokes pay?** Each body lived several times, with and without strokes.
+- A and C: nothing to be seen (A -4.4 %, se 2.5, and +0.1 %, se 2.4; C -3.8 %, se 5.1, and +6.2 %, se 6.8 of income). An effect below about 5 % in A and 12 % in C could not have been seen.
+- B: yes, for a while. Income +35 % in 1,024 ticks at tick 38,400, nearly all from hanging higher in the light. At 40,000 the gain (7.5 umol in 1,000 ticks, se 3.4) no longer covers the price for certain (9.1, se 0.2, of an income of 55). This is one family, 11 to 27 bodies in 3 to 5 cells.
+- For other body plans it does not hold. Full strokes given to every body with muscle change the income in mid-water by -14 % (se 2.5; B's world without B, 97 families), -6 % (se 3.5; A) and +1.5 % (se 3.0; C).
+- Strokes work as a brake, not as a lift. Bodies a little heavier than water sink 4 to 6 mm/s slower with strokes, light ones rise 3 to 8 mm/s slower, heavier ones go either way. In 2 of about 7,500 bodies strokes turned sinking into rising.
+
+**What ended them?** Hunger, with hardly an exception, and few young; loss of the parts by mutation is 1 to 2 % per birth. B was overgrown: the light at its bodies fell from 0.65 to 0.48. The falls of A and C are ordinary family
+fates: of 33 and 32 other families of 40 bodies or more, 27 % and 25 % did as badly at the same time. So no disadvantage of strokes is shown, and no advantage either.
+
+**Why "away from food"?** By chance.
+- Only B steers. With its turning weights cut the gain goes from -19.9 mm (se 2.3) to +2.5 mm (se 2.9); turned round it is +16.6 mm. In C the gain stays the same with the weights cut (-2.45 for -2.48 mm).
+- Turning weights of new brains point either way (190 to 162 after 50 births, 207 to 191 after 200), and nothing in the world corrects them. The "0 of 8 directions" are eight looks at the same family, not eight observations.
+
+**At sea a command to turn is often not obeyed.** The engine finds the steering sign of a body by a probe without weight, and the swim test has no weight either. With its real weight, a body with a hand-made "towards" brain goes
+to the light in 29 % (A), 61 % (B) and 51 % (C) of 200 plans each; without weight in 85, 88 and 53 %. Bodies that sink slower than a third of their swimming speed obey (93 and 89 % in A and B), but in the median they sink 2 to 9 times
+faster than they swim. In A and B the turns in the whole world agree with the test with weight, in C they do not. On the bed commands work: 75 to 81 % of the families turn as told.
+
+**What would a perfect aim be worth?** (`wave_next worth`) Every grown free body was carried at 15 mm/s for 1,024 ticks, for free, in each of eight ways. Income against "not carried", standard error by cells:
+
+| | up | down | to more light | to less light | to the best food patch | to the nearest body | a random way |
+|---|---|---|---|---|---|---|---|
+| 20261221 at 40,000, all 6,736 | +7.6 (0.7) | -5.1 (0.5) | +1.9 (0.5) | +3.1 (0.5) | +2.2 (0.5) | -0.9 (0.4) | +2.8 (0.5) |
+| the same, mid-water with muscle, 857 | **+30.8** (2.6) | -17.4 (1.7) | +0.7 (1.4) | +2.5 (1.4) | +0.8 (1.3) | -3.2 (1.2) | +1.6 (1.4) |
+| the same, on the bed with a gut, 1,759 | -0.2 (0.6) | -0.1 (0.6) | +4.6 (0.9) | +6.8 (1.1) | +6.5 (0.9) | 0.0 (0.6) | +6.7 (1.0) |
+| 20261128 at 200,000, all 4,637 | +12.4 (0.6) | -14.2 (0.6) | +2.1 (0.5) | +2.2 (0.5) | +0.9 (0.4) | +1.5 (0.4) | +2.4 (0.5) |
+| the same, those that could bite, 115 | -0.5 (2.4) | -0.1 (2.0) | -2.1 (2.6) | +0.8 (3.0) | -0.4 (2.5) | -6.0 (3.2) | +1.3 (3.3) |
+
+- **No sideways aim beats a random way**, not for plants, not for eaters on the bed, not for hunters. The mark, written before, was +10 % and more than a random way. At 60 mm/s it is the same (20261221: 3 to 13 % less than a random way).
+- Up pays, and steering does not bring a body up: single bodies that turn towards the light above them climb -0.5 to +0.3 mm/s faster than without turning (median, five worlds, 200 plans each; the mark was 5 mm/s in a quarter of the plans, 1 to 17 % reach it).
+- Why the best food patch is worth no more than any other: the eaters sit on a patch that is empty (0 to 3 % of its limit in 7 of 8 worlds), and nearly every other patch is fuller. Leaving pays a little, knowing where to go does not.
+
+**Faults found in the engine** (not changed here)
+1. *There are no lumps of food.* When a dead body reaches the bed, the 0.75 m patch under it takes at most 60 umol. The rest counts as buried at that moment and comes back spread evenly over the 9 m2 of the cell
+   (`top_up_labile_in_place`, `distribute_patch_add` in `sim-life/src/lib.rs`). In three worlds 69 to 84 % of all dead matter was buried on arrival. In a real sea a dead body lies where it fell and is found by its smell.
+   A book kept beside the engine (`wave_next lumps`) asks what a way to the nearest lump would earn if dead bodies stayed where they fell:
+
+| income of the eaters on the bed, % (se) | way to the nearest lump against a random way: 5 mm/s | 15 mm/s | 40 mm/s | way to the lump against sitting: 5, 15, 40 mm/s |
+|---|---|---|---|---|
+| 20261221 at 40,000 (2,123 bodies) | +4.1 (0.6) | +7.8 (0.9) | +11.4 (1.3) | +2.7, +6.0, +9.7 |
+| 20261221 at 80,000 (1,124) | +3.7 (0.3) | +7.7 (0.6) | +10.1 (0.7) | +1.9, +4.4, +6.6 |
+| 20261224 at 40,000 (582) | +4.8 (0.6) | +10.9 (1.0) | +16.8 (1.4) | +1.5, +4.8, +10.3 |
+
+   The mark (+10 % at 5 mm/s, a speed bodies have today) is missed in all three. (40 mm/s is what a clean chain of 5 to 8 parts swims; evolved bodies with muscle make 8 to 18 in the median.) But it is the only sideways aim found that beats a random way at all, and a random way loses 2 to 7 % against sitting, so lumps do not pay for
+   moving as such. (A fourth world, 20261224 at 25,600, gave +4.2 and +8.6 %, but the book missed 30 % of the dead matter there and does not count.)
+2. *A jump at muscle 0.02.* Above it a body moves by the jointed law, below it as one ball. The same bodies sink 36 or 103 mm/s (B's world), 49 or 137 (C's). By hand it is 55 to 78, between the two. For free bodies in mid-water,
+   muscle that never moves was worth +14.8 of 24.6 umol, about 2.5 times what B's strokes gave. On the bed it does not matter.
+3. *The steering sign is found without weight* (above).
+4. *The senses look along a level frame.* The bodies tip (over 10 degrees in 43 to 64 % of the mid-water bodies with a flat plan), eye and smell do not. A true frame did not make the brains steer better (31, 49 and 44 %), so this is a small fault.
+5. *Births at the limit of 8,192 bodies go by the number of the cell:* the 200 busiest of 2,562 cells get 78 to 99 % of the births of 512 ticks, where an even draw would give 59 to 63 %. That makes the fate of a small family a matter of its place.
+
+**What was claimed on the way and did not hold.** That A and C fell because strokes are a disadvantage (measured against single bodies; against families it is an ordinary fate). That the steering sign is right in 130 of 150 plans (true
+only without weight). That an aim has no worth because "towards" and "away" earned the same (both halves had gone to the same place; the table above is the proper test). That the wrong frame of the senses explains why commands fail
+with weight. That a bed eater would gain 30 % from the best patch and a hunter 10 to 30 % from the nearest body (our own forecasts; measured +6.5 % and -6 %).
+
+**What it means.** First strokes come by themselves, often enough. They pay only by keeping a body up in the light, which asks for no direction. In the present world no direction in the plane is worth anything, so nothing can select a
+brain that steers, and a sign of the steering gain, plus or minus, is a coin toss of one family. A pass of gate 2A by such a toss would not be an animal that looks for food. No small change we tested on paper or beside the engine
+gives a direction the +10 % that would show against the luck of families within a run at the speed bodies have today.
+
+**Next: dead bodies stay where they fell** (new experiment, for one builder; behind a switch in a new profile, off everywhere else)
+- *Honest expectation.* It will most likely not bring a steering swimmer by itself. Strokes like B's cost about 17 % of the income, and even a perfect aim at lumps earns only 2 to 10 % more than sitting. It is chosen because it repairs a
+  plain fault, and because without it, or something like it, no direction is worth anything and every later step towards steering is a coin toss.
+- *Physics and biology.* A carcass is a heap at one place. Patches of algae on real sea beds measure 10 to 100 cm2 (papers that cite Blanchard 1990 and Sandulli and Pinckney 1999, second hand), ours 5,600. The oldest
+  trails of moving animals are grazing trails in the bed, by bodies of 2 to 7 mm that looked for organic matter (Evans and others 2020, doi 10.1073/pnas.2001045117; whose trails they are is disputed).
+- *Smallest change.* A sinking parcel that reaches the bed, and a body that dies on it, stays in the list `aggregates` as a parcel at rest, rots at the rate of surface food (0.0009 per 8 ticks) and is eaten by the law of bed food, with its
+  mass spread over a circle of 5 cm and the limit of the gut unchanged. No new sense: smell already smells parcels, left against right, over about 0.45 m. No new save format: parcels are saved today.
+  Two traps: the present law for parcels gives nothing to a body that does not move against the parcel, so a lying parcel must NOT use it, otherwise it would pay for movement; and more than 6 parcels in a cell are melted
+  together at their mean place, which must not happen to lying ones.
+- *Why it does not reward swimming.* A body eats because it touches food, whether it swam, drifted or sat there when the food fell. 25 to 74 % of the sitters get some. A random way gets less than sitting.
+- *Filter, 10 to 20 minutes for each world and speed.* `wave_next worth` in the changed engine with one more way, "to the nearest lying parcel", after 1,024 ticks with the switch on; the three worlds above.
+  Predicted, eaters on the bed at 15 mm/s: +8 to +11 % against a random way (+4 to +5 % at 5 mm/s), and a random way worth no more than today (+7 % in 20261221 at 40,000).
+  *Stop* if it is under +5 % at 15 mm/s in two of the three worlds, or if a random way earns more than today by 2 se: then the switch stays off and food on the bed is closed as a way to steering.
+- *Only if the filter holds, selection.* The same three worlds, 8,192 ticks, four courses of chance each, switch on and off (24 runs). All eaters on the bed with muscle get nerve, full strokes and a smell weight towards or away, half and half.
+  Predicted: descendants of "towards" over "away" 1.05 to 1.15 with lumps, 1.00 without. *Stop* below 1.03 or within 2 se of 1. No run from one cell before that; there we expect no pass of gate 2A (our guess: under 5 % per world).
+- *Cost.* Building 5 to 7 hours (the water renewal of entry 8, somewhat larger, took 6 h 43 min from claim to commit), filter 1 to 2 hours, selection about 5 hours of one core.
+
+**Second and third choice**
+- *One law of falling for all bodies, and the steering sign found with weight.* It must be done before a world is certified: today muscle is paid for as a parachute, and commands fail in mid-water. But it gives no direction any worth
+  (table above), and it takes away what makes muscle common now. Second, not first. Check for it: the same body at muscle 0.019 and 0.021 falls equally fast, at 55 to 78 mm/s for B's world; a "towards" brain with weight goes to the light in 80 % of the plans.
+- *Finer food patches (brief 5.5).* A finer grid makes the sitter poorer but the mover hardly richer: at 5 mm/s it sweeps 3 umol in 1,024 ticks, 4 % of an income. As an upper limit the eaters of 20261221 were
+  carried at 60 mm/s over today's patches, which crosses edges as often as 15 mm/s over patches four times finer and sweeps more food: a random way earned +38.0 % (se 2.5), the best patch +35.0 % (se 2.3). So a finer grid would pay
+  for moving, in any direction, and not for steering.
+- Also weighed: hunters (no gain from the nearest body, which is 0.1 m away; what they eat is mostly their own young, brief 5.4); fair birth order and several runs for each arm (less noise, but no reason to steer; needed for every later run from one cell).
+
+**Limits.** Three worlds at the fast mutation rate; the payment of B is one family. The aims were tested for 32 s of life, in two worlds, on bodies carried by hand. The book of the lumps does not take the lumps out of the even rain
+and does not let its bodies die. The steering tests with weight are single bodies in still water; the whole world agrees with them in A and B only.
+
 ## Running since 2026-12-25, do not repeat
-On the cloud machine since 2026-12-26 08:30 UTC: the study of the swimmers of entry 9, with stored states of both worlds (seed 20261224 under `v21-r2`, seed 20261221 under `v21-r3`, rate 0.2).
+Nothing at the moment. The study of the swimmers of entry 9 is finished (entry 10); the experiment it proposes, dead bodies that stay where they fell, is free.
 
 Free for another computer: brief 5.2 with seed 20261222 (both rates, to tick 80,000).

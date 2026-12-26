@@ -27,3 +27,21 @@ Run cargo build --release inside this folder. WORLD is a .gnsz file; profile non
   the other worlds. an_climate.py: the climate step alone, with and without the season. Used in notes/mass_halving.md.
 - old_engine/: follows a world of 2026-12-08 with the engine of that time (git archive 5019664, set the two paths in its Cargo.toml): old_tree
   WORLD TICKS OUTPREFIX.
+
+Tools of the study of the wave (entry 10 of docs/EVOLUTION_ROUNDS.md). Applying a profile to a loaded world with an old build sets the mutation rate back to 0.05: use profile none.
+- wave_who follow SEED PROFILE RATE UNTIL OUTDIR [CHECK_TICK...]: grows a world from its seed, untouched, and writes every birth, every death and, every 512 ticks, all bodies (200 MB and 90 to 100 minutes for 45,000 ticks); goes on
+  from the last stored part; prints state hashes at the CHECK_TICKs. wave_who far WORLD TICKS OUT.tsv: the same state with and without the strokes of the bodies that stroke. Readers an_who.py to an_who14.py, the first line of each says what it answers: families (an_who.py), account of bodies with
+  all four parts (2), group against bodies of the same cells (3, 4, 10), the queue for births (5), traits of the winners (6), strokers by window (7), descent (8), what drives the command (9), how rare a missing part is (11), way (12), rise against fall (13), table (14).
+- wave_pay cross WORLD MODS WARM T1,T2,.. SPLIT paid,none,price,free,limp,m19,m21 OUT: did strokes pay the bodies that stroke? Every body lives once with each treatment. an_pay.py, an_pay_kin.py, an_pay_match.py; with JOLT=n on other courses of chance, an_pay_reps.py.
+  Others: check (own price against the engine's), replay (bodies put on the recorded way, an_pay_way.py), sink WORLD TICKS OUT (vertical speed with and without muscle), shade WORLD OUT (who takes the light), forward WORLD KIND TICKS EVERY OUT (the world under one treatment). FOCUS=K keeps only the cells round the group.
+- wave_steer arms|signs|ocean|compass|flip|paths|kinesis|newborn: the swimmers of the swim test cue by cue and weight by weight, hand-made brains, what is sensed in the sea, does an aim pay. an_steer.py WORD FILE. The head of the program lists the arguments.
+  Its sign checks are made WITHOUT weight, as the swim test is. For the sea use wave_refute turn.
+- wave_refute aim|own|strokes|eye WORLD OUT TICKS, turn WORLD OUT [N], fall WORLD OUT TICKS: second route to the three programs above: hand-made brains in the real sea, strong strokes for every body plan, turning without and with weight,
+  sinking just under and just over muscle 0.02. an_refute.py fall|aim|strokes FILE; an_refute_turn.py, _sign.py, _sea.py, _split.py (steering), _fall.py (is the fall of a family more than other families do), _kin.py (descent), _pay.py, _pay2.py, _strokes.py.
+- wave_next worth WORLD PROFILE OUT TICKS SPEED: what would a perfect aim earn? Every grown free body is carried for free once each way: not at all, up, down, to more light, to less light, to the richest bed patch, to the nearest body, in a random direction.
+  an_next.py worth FILE [TICK] [group=all|mus|mid|mid_mus|bed|gutbed|bite|swim]. 1,024 ticks cost 10 to 15 minutes for the eight arms.
+  wave_next frame WORLD PROFILE OUT [N]: single bodies with 0, 3, 10, 31 and 100 % of their weight: do they turn as told, about their own axis and seen from above. an_next.py frame FILE...
+  wave_next lift WORLD PROFILE OUT [N]: single bodies that steer by the light from above: do they climb? an_next.py lift FILE...
+  LAW=1 [SPEEDS=5,15] wave_next lumps WORLD 1024 1024 OUT: a book beside the untouched engine: what would dead bodies be worth if they stayed as lumps where they fell? 3 to 5 minutes; its printed check compares the book with the
+  engine's own account of the bed (more than 15 % apart: do not use the table). an_next.py lumps FILE...
+  wave_next food WORLD...: how full the 16 food patches of a cell are and what the bodies with a gut lie on (seconds). wave_next feed WORLD TICKS: how much of what they eat comes over the edges of their patch. wave_next tilt WORLD PROFILE TICKS: how bodies lie in the water, how near the next body is.
