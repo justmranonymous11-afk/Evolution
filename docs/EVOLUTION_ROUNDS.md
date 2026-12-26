@@ -347,6 +347,7 @@ Both corrections close a way in which a stroke that goes nowhere was paid. No co
   that start could tell little and is left out. Arms and command as in 8b, engine as corrected.
 - **What counts as a confirmation.** In a start: at the end at least 20 travellers under `v21-r3`, at least 1.5 times those of `v21-r2` and more than under the cure alone, from at least 3
   bodies of the start, none of them with more than half of the travellers. The stop rule of entry 8 stays: 5.3 ends if `v21-r3` ends in both starts below 20 and below 1.5 times `v21-r2`.
+- **Added while the arms without the law were running, before any result with it.** The start of 8b at 80,000 once more under the corrected law, to see how much one run says.
 - **My forecast.** One start of two or none; a confirmation in both has a chance of about 10 % (a guess). Travellers that push against an edge are counted apart.
 
 ## Running since 2026-12-25, do not repeat
