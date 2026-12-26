@@ -385,6 +385,26 @@ Both corrections close a way in which a stroke that goes nowhere was paid. No co
 - **What to look at in D first.** The `v21-r2` twin of 20261224 had a wave of strokes by itself: 306 bodies at tick 25,600, still 24 at 40,960 (swim score 2.30 at 40,000, away from the light), 4 at 45,056.
   Does the law hold that wave? The same question can be asked cheaper with step C from its stored world at 40,000 (about 40 minutes for three arms; not done).
 
+### 8e. The runs from one cell (D), 2026-12-26, and the end of 5.3
+- **Runs.** The commands and marks of 8d, engine of commit fe1b163, both to tick 80,000. Audits clean. State hashes 4f41a6a014bcca7e (20261221) and 2f289e71c3b7d0af (20261224).
+
+| tick 40,001 to 80,000, mean | 20261221 `v21-r3` | its `v21-r2` twin | 20261224 `v21-r3` | its `v21-r2` twin |
+|---|---|---|---|---|
+| bodies that stroke (mark: 76 and 18) | **14.9** | 38.3 | **30.6** | 8.6 |
+| bodies that could bite | 4 | 67 | 26 | 0.3 |
+| eaten by tick 80,000 | 1 | 65 | 18 | 0 |
+| bodies | 5,871 | 7,970 | 5,620 | 6,308 |
+| most strokers in any sample (tick) | 253 (15,360) | 101 (61,440) | 55 (21,504) | 306 (25,600) |
+| gate score at 80,000 (steering gain) | 0.38 (-3.8 mm) | 0.19 (0.1 mm) | 0.63 (-0.3 mm) | 0.03 (0.0 mm) |
+
+- **Result: the marks are missed.** One world of two has twice the strokers of its twin (3.6 times), the other has 0.4 times. Both were needed.
+- **What the four runs say together.** Swimmers and hunters come and go in single families, in each world at another time, with and without the law. Between two runs of the same seed under two laws the numbers differ
+  by 3 to 200 times in either direction, so one run for each arm can show only very large effects. Any later test from one cell needs several runs in each arm, or a measure taken from many families.
+- **Stop rule for hunger: not reached.** Light income was 0.78 to 1.15 of the twin and bodies 0.68 to 1.00, measured in steps of 8,192 ticks (the rule: below 0.60).
+- **5.3 is closed.** The law stays in the engine as honest physics, tested, behind its switch and off (`v21-r3`). It is not part of any profile that counts.
+- **What may reopen it.** Entry 9 and the study after it look at a switch in the engine at muscle 0.02, which decides how fast a body sinks. It acted in all runs above, in both arms. If it is replaced by one law for all
+  bodies, the filter A may be repeated under that law; that needs its own marks.
+
 ## 9. Four times the mutation rate, second seed (brief 5.2, seed 20261224), 2026-12-26
 - **Run.** `run-world --seed 20261224 --profile v21-r2 --mutation-rate 0.2 --until-tick 80000 --threads 1`, engine of commit f633819, 100 minutes. The normal rate is `w1_control`, whose
   series begins at tick 40,000 (`swim_parts` were not counted then, so only the scores and the meals can be compared).
@@ -421,8 +441,6 @@ Both corrections close a way in which a stroke that goes nowhere was paid. No co
 - **Limits.** One run. It has another mutation rate than the present physics, so its scores do not count for the question.
 
 ## Running since 2026-12-25, do not repeat
-On the cloud machine since 2026-12-26 06:57 UTC: brief 5.3, step D (entry 8d has the commands and the marks, which stand as written there): `v21-r3` at rate 0.2 from one cell to tick 80,000,
-seeds 20261221 and 20261224.
 On the cloud machine since 2026-12-26 08:30 UTC: the study of the swimmers of entry 9, with stored states of both worlds (seed 20261224 under `v21-r2`, seed 20261221 under `v21-r3`, rate 0.2).
 
 Free for another computer: brief 5.2 with seed 20261222 (both rates, to tick 80,000).
