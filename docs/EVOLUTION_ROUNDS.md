@@ -205,6 +205,9 @@ evidence unless it says so.
 - **Not the gate.** Gate 2D asks for 12 pairs from the finally chosen physics. This is one pair on a development seed.
 
 ## Running since 2026-12-25, do not repeat
-On the cloud machine since 14:08 UTC: brief 5.3 (design, switch and filter; its long runs follow only if the filter passes).
+On the cloud machine since 14:08 UTC: brief 5.3 (built and filtered, in review; entry 8 follows).
+On the cloud machine since 2026-12-26 04:11 UTC: brief 5.2 with seed 20261224 at mutation rate 0.2 on `v21-r2`, to tick 80,000. Its twin at the normal rate
+exists (`w1_control`, to tick 302,144). It is also the comparison that brief 5.3 needs. If another computer has begun the same run, finish it: equal state
+hashes at equal ticks are a test of the machines.
 
-Free for another computer: brief 5.2 with seed 20261224 (both rates, to tick 80,000).
+Free for another computer: brief 5.2 with seed 20261222 (both rates, to tick 80,000).
