@@ -282,9 +282,11 @@ fn start_world(a: &RunWorldArgs) -> Result<(World, Identity, Option<SourceRecord
         });
         let mut w = u.world;
         if let Some(p) = a.profile {
-            let ratio = w.life.photon_ratio;
+            // A profile sets both back to its own values; the world keeps those it was saved with.
+            let (ratio, rate) = (w.life.photon_ratio, w.life.mutation_rate);
             sim(w.apply_physics_profile(p))?;
             w.life.photon_ratio = ratio;
+            w.life.mutation_rate = rate;
         }
         (w, Some((path.display().to_string(), hash)), a.profile)
     } else {
@@ -886,6 +888,23 @@ mod tests {
         let parts = &whole["final_sample"]["swim_parts"];
         let chain = ["grown_free", "muscle", "nerve", "drive", "strokes"].map(|k| parts[k].as_u64().unwrap());
         assert!(chain.windows(2).all(|p| p[0] >= p[1]), "{chain:?}");
+    }
+
+    /// A saved world goes on with its own rate and energy level, also when the profile is named again.
+    #[test]
+    fn a_named_profile_keeps_the_rate_and_energy_of_the_file() {
+        let (one, two) = (TempDir::new("own_rate"), TempDir::new("own_rate_direct"));
+        let with = |until| RunWorldArgs { mutation_rate: Some(0.2), photon_ratio: Some(3.5), ..args(until) };
+        finish(&with(100), &one.0);
+        let direct = finish(&with(200), &two.0);
+        let on = RunWorldArgs {
+            seed: None,
+            from: Some(one.0.join("checkpoints").join(ckpt_name(100))),
+            ..args(200)
+        };
+        let on = finish(&on, &TempDir::new("own_rate_on").0);
+        assert_eq!(on["physics"]["switches"]["mutation_rate"], json!(0.2));
+        assert_eq!(on["final_state_blake3"], direct["final_state_blake3"]);
     }
 
     /// Extending a finished run gives the files of one that went there directly.
